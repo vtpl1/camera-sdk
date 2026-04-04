@@ -1,0 +1,204 @@
+version: "2"
+
+run:
+  timeout: 5m
+  modules-download-mode: readonly
+
+# --- Formatters (were linters in v1, now separate in v2) ---
+formatters:
+  enable:
+    - gofumpt
+    - goimports
+  settings:
+    goimports:
+      local-prefixes:
+        - github.com/vtpl1/camera-sdk
+
+# --- Linters ---
+linters:
+  # Start with the standard set (errcheck, govet, ineffassign, staticcheck, unused)
+  # then add SDK-relevant linters on top.
+  default: standard
+  enable:
+    # Error discipline — critical for SDK consumers.
+    - errname        # Sentinel errors: Err prefix; error types: Error suffix.
+    - errorlint      # Correct %w wrapping, errors.Is/As usage.
+
+    # Exhaustiveness — SDK uses const-iota enums for codecs, vendors, statuses.
+    - exhaustive     # Missing switch cases on typed constants.
+
+    # Code quality.
+    - forbidigo      # Ban fmt.Print*, log.Fatal*, panic in library code.
+    - gocognit       # Cognitive complexity cap.
+    - unparam        # Detect unused function parameters — keeps SDK API clean.
+    - revive         # Style rules aligned with GO_CODING_STYLE_GUIDE.md.
+    - misspell       # SDK docs are consumed via godoc — spelling matters.
+    - godot          # Comments end with a period.
+    - nolintlint     # //nolint must specify linter and reason.
+
+    # Modern Go.
+    - copyloopvar    # Flag stale v := v loop copies (unnecessary since Go 1.22).
+    - modernize      # Suggest slices.Contains, strings.Cut, wg.Go, etc.
+
+  settings:
+    # --- govet: enable all analyzers except fieldalignment ---
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment  # Useful but too noisy for protocol structs.
+
+    # --- staticcheck: disable naming checks handled by revive ---
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST1003"  # Naming conventions — revive handles this with our initialism list.
+        - "-ST1016"  # Receiver names — revive var-naming covers this.
+        - "-ST1020"  # Exported function comment — revive exported rule.
+        - "-ST1021"  # Exported type comment — revive exported rule.
+        - "-ST1022"  # Exported var comment — revive exported rule.
+
+    # --- exhaustive ---
+    exhaustive:
+      default-signifies-exhaustive: true  # `default:` case counts as exhaustive.
+
+    # --- forbidigo: ban print/fatal/panic in library code ---
+    forbidigo:
+      forbid:
+        - pattern: "^fmt\\.Print"
+          msg: "use structured logging, not fmt.Print* in library code"
+        - pattern: "^log\\.Fatal"
+          msg: "do not call log.Fatal in library code — return errors"
+        - pattern: "^log\\.Panic"
+          msg: "do not panic in library code — return errors"
+      analyze-types: true
+
+    # --- gocognit: cognitive complexity threshold ---
+    gocognit:
+      min-complexity: 30  # Moderate — allows protocol parsing switch statements.
+
+    # --- godot: comments end with a period ---
+    godot:
+      scope: toplevel  # Only check top-level (exported) doc comments.
+
+    # --- misspell ---
+    misspell:
+      locale: US
+
+    # --- nolintlint: enforce clean nolint directives ---
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+    # --- revive: comprehensive style rules ---
+    revive:
+      rules:
+        # Naming.
+        - name: var-naming
+          arguments:
+            # Domain initialisms that must be ALL-CAPS.
+            - - "RTSP"
+              - "ONVIF"
+              - "PTZ"
+              - "MJPEG"
+              - "RTP"
+              - "SDP"
+              - "STUN"
+              - "TURN"
+              - "ICE"
+              - "NAT"
+              - "SSDP"
+              - "UUID"
+              - "ISAPI"
+              - "VAPIX"
+              - "CGI"
+              - "OUI"
+              - "NTP"
+              - "DHCP"
+              - "WDR"
+            - []  # No deny-list.
+            - - upperCaseConst: false  # Ban SCREAMING_SNAKE_CASE.
+        - name: exported
+          arguments:
+            - checkPrivateReceivers
+            - sayRepetitiveInsteadOfStutters
+
+        # Error handling.
+        - name: error-return       # Error must be the last return value.
+        - name: error-strings      # Error strings: lowercase, no trailing punctuation.
+        - name: error-naming       # Sentinel errors: Err prefix.
+
+        # Code style.
+        - name: blank-imports      # Blank imports only in main or test files.
+        - name: context-as-argument  # context.Context must be first parameter.
+        - name: dot-imports        # No dot imports.
+        - name: increment-decrement  # Use i++ not i += 1.
+        - name: var-declaration    # Simplify var declarations.
+        - name: range              # Simplify range expressions.
+        - name: receiver-naming    # Short receiver names (1-2 chars).
+        - name: indent-error-flow  # Error handling on the indented path.
+        - name: superfluous-else   # No else after return/break/continue.
+        - name: unreachable-code
+        - name: redefines-builtin-id
+        - name: unexported-return  # Exported func should not return unexported type.
+        - name: early-return       # Prefer early returns.
+        - name: unnecessary-stmt   # Remove unnecessary statements.
+        - name: unused-parameter
+        - name: useless-break      # Break at end of case is unnecessary.
+        - name: empty-block
+        - name: bool-literal-in-expr  # Simplify boolean expressions.
+        - name: constant-logical-expr
+        - name: identical-branches
+        - name: modifies-value-receiver  # Value receiver should not modify fields.
+        - name: unconditional-recursion
+        - name: waitgroup-by-value  # sync.WaitGroup must be passed by pointer.
+        - name: defer              # Defer in loop or conditional is suspicious.
+          arguments:
+            - - call-chain
+              - loop
+              - return
+
+        # Disabled — too noisy or not applicable for SDK.
+        - name: package-comments
+          disabled: true  # Not all internal packages need package comments.
+        - name: add-constant
+          disabled: true  # Protocol adapters use many inline constants.
+        - name: function-length
+          disabled: true  # ONVIF adapter has legitimately long functions.
+        - name: cognitive-complexity
+          disabled: true  # gocognit handles this.
+        - name: line-length-limit
+          disabled: true  # Not enforced — long XML/SOAP strings are fine.
+        - name: max-public-structs
+          disabled: true  # camera package has many exported types by design.
+        - name: flag-parameter
+          disabled: true  # Boolean params are acceptable in adapters.
+        - name: confusing-naming
+          disabled: true  # Multiple adapter packages share method names by design.
+        - name: get-return
+          disabled: true  # Style guide says no Get prefix — this rule enforces Get returns.
+
+  exclusions:
+    # Use golangci-lint's built-in comment and test exclusion presets.
+    presets:
+      - comments
+      - std-error-handling
+
+    rules:
+      # Allow fmt.Print/log.Fatal in CLI tool and tests.
+      - linters:
+          - forbidigo
+        path: "cmd/"
+      - linters:
+          - forbidigo
+        path: "_test\\.go$"
+
+      # Don't require doc comments on test helpers.
+      - linters:
+          - revive
+        path: "_test\\.go$"
+        text: "exported:"
+
+      # Allow unused parameters in test files.
+      - linters:
+          - unparam
+        path: "_test\\.go$"

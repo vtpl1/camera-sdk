@@ -1,0 +1,168 @@
+# camera-sdk
+
+Go SDK for discovering and managing IP cameras. Provides a unified interface across multiple vendor protocols with network discovery, video encoder configuration, imaging settings, PTZ control, and device lifecycle management.
+
+## Supported Vendors
+
+| Vendor | Protocol | Auth |
+|--------|----------|------|
+| **ONVIF** (generic) | SOAP / WS-Security | WS-UsernameToken, HTTP Digest, Basic |
+| **Hikvision** | ISAPI REST/XML | HTTP Basic |
+| **Dahua** / Amcrest | CGI key-value | HTTP Basic |
+| **Reolink** | JSON RPC | Token-based login |
+| **Axis** | VAPIX CGI | HTTP Basic |
+| **Vivotek** | VAPIX-like CGI | HTTP Digest |
+
+## Packages
+
+```
+camera/       Core domain models, interfaces, error classification, vendor OUI lookup
+discovery/    Network discovery engine (WS-Discovery, SSDP, port scan, RTSP probe)
+onvif/        ONVIF SOAP/WS-Security adapter
+hikvision/    Hikvision ISAPI adapter
+dahua/        Dahua/Amcrest CGI adapter
+reolink/      Reolink JSON RPC adapter
+axis/         Axis VAPIX adapter
+vivotek/      Vivotek CGI + HTTP Digest adapter
+registry/     Adapter registry with automatic vendor selection
+devicectl/    High-level device control service with credential caching
+cmd/discover/ CLI tool for network camera discovery
+```
+
+## Installation
+
+```bash
+go get github.com/vtpl1/camera-sdk@latest
+```
+
+## Quick Start
+
+### Discover cameras on a subnet
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+    "time"
+
+    "github.com/vtpl1/camera-sdk/camera"
+    "github.com/vtpl1/camera-sdk/discovery"
+)
+
+func main() {
+    ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    defer cancel()
+
+    engine := discovery.NewEngine(camera.NopLogger())
+    cfg := camera.DefaultDiscoveryConfig("192.168.1.0/24")
+
+    devices, _ := engine.Discover(ctx, cfg)
+    for _, dev := range devices {
+        fmt.Printf("%s  vendor=%s  model=%s\n", dev.IPAddress, dev.Vendor, dev.Model)
+    }
+}
+```
+
+### Control a camera via the unified adapter interface
+
+```go
+package main
+
+import (
+    "context"
+    "fmt"
+
+    "github.com/vtpl1/camera-sdk/camera"
+    "github.com/vtpl1/camera-sdk/hikvision"
+)
+
+func main() {
+    ctx := context.Background()
+    adapter := hikvision.New()
+    creds := camera.DeviceCredentials{Username: "admin", Password: "password"}
+
+    // Get device info.
+    info, _ := adapter.DeviceInfo(ctx, "192.168.1.100", creds)
+    fmt.Printf("Model: %s  Firmware: %s\n", info.Model, info.Firmware)
+
+    // Get stream profiles.
+    streams, _ := adapter.StreamProfiles(ctx, "192.168.1.100", creds)
+    for _, s := range streams {
+        fmt.Printf("  %s: %s\n", s.Label, s.URI)
+    }
+
+    // PTZ control.
+    _ = adapter.ContinuousMove(ctx, "192.168.1.100", creds, 0.5, 0.0, 0.0) // pan right
+    _ = adapter.StopPTZ(ctx, "192.168.1.100", creds)
+}
+```
+
+### Use devicectl for vendor-agnostic operations with credential caching
+
+```go
+reg := registry.NewDefaultAdapterRegistry()
+svc := devicectl.NewService(reg, myResolver, camera.NopLogger())
+
+// Operations auto-select the correct vendor adapter and cache credentials.
+streams, _ := svc.Streams(ctx, cameraID)
+_ = svc.PTZMove(ctx, cameraID, 0.5, 0.0, 0.0)
+_ = svc.SetImaging(ctx, cameraID, &camera.ImagingSettings{Brightness: 60})
+```
+
+## DeviceAdapter Interface
+
+All vendor adapters implement `camera.DeviceAdapter`:
+
+```go
+type DeviceAdapter interface {
+    Vendor() VendorType
+    DeviceInfo(ctx, addr, creds) (*DeviceInfo, error)
+    StreamProfiles(ctx, addr, creds) ([]StreamProfile, error)
+    VideoEncoderConfig(ctx, addr, creds, profileID) (*VideoEncoderConfig, error)
+    SetVideoEncoderConfig(ctx, addr, creds, profileID, cfg) error
+    NetworkConfig(ctx, addr, creds) (*NetworkConfig, error)
+    SetNetworkConfig(ctx, addr, creds, cfg) error
+    ImagingSettings(ctx, addr, creds) (*ImagingSettings, error)
+    SetImagingSettings(ctx, addr, creds, settings) error
+    ContinuousMove(ctx, addr, creds, pan, tilt, zoom) error
+    StopPTZ(ctx, addr, creds) error
+    ListPresets(ctx, addr, creds) ([]PTZPreset, error)
+    GotoPreset(ctx, addr, creds, presetID) error
+    SystemTime(ctx, addr, creds) (time.Time, error)
+    SetSystemTime(ctx, addr, creds, t) error
+    Reboot(ctx, addr, creds) error
+}
+```
+
+## Discovery CLI
+
+```bash
+# Build and run.
+go run ./cmd/discover -subnet 192.168.1.0/24
+
+# With enrichment (queries device info and streams).
+go run ./cmd/discover -subnet 192.168.1.0/24 -enrich -user admin -pass secret
+
+# JSON output.
+go run ./cmd/discover -subnet 192.168.1.0/24 -json
+```
+
+## Development
+
+```bash
+make build        # Build all packages and CLI
+make lint         # Run golangci-lint
+make test         # Run tests with race detector
+make test-cover   # Run tests with coverage report
+make clean        # Remove build artifacts
+```
+
+## Requirements
+
+- Go 1.26+
+
+## License
+
+[MIT](LICENSE)
