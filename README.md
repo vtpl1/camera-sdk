@@ -2,7 +2,7 @@
 
 Go SDK for discovering and managing IP cameras. Provides a unified interface across multiple vendor protocols with network discovery, video encoder configuration, imaging settings, PTZ control, and device lifecycle management.
 
-## Supported Vendors
+## Supported Vendor Adapters
 
 | Vendor | Protocol | Auth |
 |--------|----------|------|
@@ -13,10 +13,61 @@ Go SDK for discovering and managing IP cameras. Provides a unified interface acr
 | **Axis** | VAPIX CGI | HTTP Basic |
 | **Vivotek** | VAPIX-like CGI | HTTP Digest |
 
+## RTSP URL Templates
+
+The SDK includes a built-in RTSP URL template database covering 20 vendors. Use it to generate candidate RTSP URLs without connecting to the camera first.
+
+| Vendor | Auth | Notes |
+|--------|------|-------|
+| Hikvision | Digest | `/Streaming/Channels/{ch}01`, legacy `/h264/` paths |
+| Dahua / Amcrest | Digest | `/cam/realmonitor?channel={ch}&subtype=N` |
+| Reolink | Basic | `/Preview_{ch:02d}_main` |
+| Axis | Digest | `/axis-media/media.amp` with codec query params |
+| Vivotek | Digest | `/live.sdp`, `/live2.sdp` |
+| Uniview / UNV | Digest | IPC `/media/videoN`, NVR `/unicast/cN/sN/live` |
+| Hanwha / Wisenet | Digest | `/profile1/media.smp` |
+| Bosch | Digest | `/?inst=N` with H.264/H.265 query params |
+| Pelco | Digest | `/stream1`, `/stream2` |
+| TP-Link / Tapo | Basic | `/stream1`, `/stream2` |
+| Verkada | Basic | Port 8554, `/high`, `/standard` |
+| GeoVision | Basic | Port 8554, `/CH001.sdp` |
+| ACTi | Basic | Port 7070 |
+| Milesight | Digest | `//main`, `//sub` (double slash required) |
+| XMEye / Xiongmai | In-URL | Credentials embedded in path |
+| Foscam | Basic | `/videoMain`, `/videoSub` |
+| Wyze | Basic | Requires beta RTSP firmware |
+| i-PRO / Panasonic | Digest | `/MediaInput/stream_N`, legacy Panasonic paths |
+
+### RTSP API
+
+```go
+// Suggest candidate RTSP URLs for a camera.
+profiles := camera.SuggestRTSPURLs("hikvision", "192.168.1.100", "admin", "pass123", 1)
+for _, p := range profiles {
+    fmt.Printf("%-20s %s\n", p.Label, p.URI)
+}
+// hikvision_main         rtsp://admin:pass123@192.168.1.100:554/Streaming/Channels/101
+// hikvision_sub          rtsp://admin:pass123@192.168.1.100:554/Streaming/Channels/102
+// hikvision_third        rtsp://admin:pass123@192.168.1.100:554/Streaming/Channels/103
+// hikvision_main-legacy  rtsp://admin:pass123@192.168.1.100:554/h264/ch1/main/av_stream
+// hikvision_sub-legacy   rtsp://admin:pass123@192.168.1.100:554/h264/ch1/sub/av_stream
+
+// Look up vendor metadata (auth method, default user, notes).
+info := camera.LookupRTSPVendor("dahua")
+fmt.Println(info.Auth, info.DefaultUser, info.Notes)
+
+// Also accepts raw manufacturer strings.
+info = camera.LookupRTSPVendor("Hangzhou Hikvision")
+
+// List all vendors with known templates.
+vendors := camera.ListRTSPVendors()
+```
+
 ## Packages
 
 ```
-camera/       Core domain models, interfaces, error classification, vendor OUI lookup
+camera/       Core domain models, interfaces, error classification, vendor OUI lookup,
+              RTSP URL template registry
 discovery/    Network discovery engine (WS-Discovery, SSDP, port scan, RTSP probe)
 onvif/        ONVIF SOAP/WS-Security adapter
 hikvision/    Hikvision ISAPI adapter
@@ -153,9 +204,10 @@ go run ./cmd/discover -subnet 192.168.1.0/24 -json
 
 ```bash
 make build        # Build all packages and CLI
-make lint         # Run golangci-lint
+make lint         # Run golangci-lint (via go tool)
 make test         # Run tests with race detector
 make test-cover   # Run tests with coverage report
+make fmt          # Format code with gofumpt and goimports
 make clean        # Remove build artifacts
 ```
 

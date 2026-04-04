@@ -22,6 +22,8 @@ func NormalizeVendor(manufacturer string) string {
 		return "vivotek"
 	case strings.Contains(m, "uniview") || strings.Contains(m, "unv"):
 		return "uniview"
+	case strings.Contains(m, "i-pro") || strings.Contains(m, "ipro") || strings.Contains(m, "panasonic"):
+		return "ipro"
 	}
 	return ""
 }
@@ -72,6 +74,8 @@ func LookupMACVendor(mac string) string {
 		"00022D": "vivotek",
 		// Uniview
 		"2418B1": "uniview",
+		// i-PRO (Panasonic)
+		"D42DC5": "ipro", "0080F0": "ipro", "001267": "ipro",
 	}
 
 	return ouiMap[oui]
