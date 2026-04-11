@@ -68,7 +68,8 @@ func (p *SSDPProber) Probe(ctx context.Context, cfg *camera.DiscoveryConfig, res
 			break
 		}
 
-		dev := parseSSDPResponse(buf[:n], addr.(*net.UDPAddr).IP.String())
+		ip := addrIP(addr)
+		dev := parseSSDPResponse(buf[:n], ip)
 		if dev != nil {
 			select {
 			case results <- dev:
@@ -119,6 +120,19 @@ func isCameraDevice(server, location string) bool {
 		}
 	}
 	return false
+}
+
+// addrIP returns the IP portion of a net.Addr as a string, using a checked
+// type assertion so a future change to the socket type cannot panic.
+func addrIP(addr net.Addr) string {
+	if udp, ok := addr.(*net.UDPAddr); ok {
+		return udp.IP.String()
+	}
+	host, _, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return addr.String()
+	}
+	return host
 }
 
 func parseHTTPHeaders(response string) map[string]string {

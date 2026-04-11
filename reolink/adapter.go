@@ -6,11 +6,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"time"
 
 	"github.com/vtpl1/camera-sdk/camera"
+	"github.com/vtpl1/camera-sdk/internal/httpx"
 )
 
 // Adapter implements the DeviceAdapter interface using Reolink JSON RPC over HTTP.
@@ -29,8 +29,10 @@ func (a *Adapter) DeviceInfo(ctx context.Context, addr string, creds camera.Devi
 		return nil, err
 	}
 
-	val := resp["value"].(map[string]any)
-	devInfo := val["DevInfo"].(map[string]any)
+	devInfo, err := nestedMap(resp, "value", "DevInfo")
+	if err != nil {
+		return nil, fmt.Errorf("reolink: GetDevInfo: %w", err)
+	}
 
 	return &camera.DeviceInfo{
 		Manufacturer: "Reolink",
@@ -68,14 +70,19 @@ func (a *Adapter) VideoEncoderConfig(ctx context.Context, addr string, creds cam
 		return nil, err
 	}
 
-	val := resp["value"].(map[string]any)
-	enc := val["Enc"].(map[string]any)
+	enc, err := nestedMap(resp, "value", "Enc")
+	if err != nil {
+		return nil, fmt.Errorf("reolink: GetEnc: %w", err)
+	}
 
 	streamKey := "mainStream"
 	if profileID == "sub" {
 		streamKey = "subStream"
 	}
-	stream := enc[streamKey].(map[string]any)
+	stream, ok := enc[streamKey].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("reolink: GetEnc: missing %s", streamKey)
+	}
 
 	codec := camera.CodecH264
 	if strVal(stream, "video") == "h265" {
@@ -127,8 +134,10 @@ func (a *Adapter) NetworkConfig(ctx context.Context, addr string, creds camera.D
 		return nil, err
 	}
 
-	val := resp["value"].(map[string]any)
-	netPort := val["NetPort"].(map[string]any)
+	netPort, err := nestedMap(resp, "value", "NetPort")
+	if err != nil {
+		return nil, fmt.Errorf("reolink: GetNetPort: %w", err)
+	}
 
 	return &camera.NetworkConfig{
 		HTTPPort: intVal(netPort, "httpPort"),
@@ -155,8 +164,10 @@ func (a *Adapter) ImagingSettings(ctx context.Context, addr string, creds camera
 		return nil, err
 	}
 
-	val := resp["value"].(map[string]any)
-	img := val["Image"].(map[string]any)
+	img, err := nestedMap(resp, "value", "Image")
+	if err != nil {
+		return nil, fmt.Errorf("reolink: GetImage: %w", err)
+	}
 
 	return &camera.ImagingSettings{
 		Brightness: floatVal(img, "bright"),
@@ -224,7 +235,10 @@ func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.Dev
 		return nil, err
 	}
 
-	val := resp["value"].(map[string]any)
+	val, ok := resp["value"].(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("reolink: GetPtzPreset: missing value field")
+	}
 	presetList, ok := val["PtzPreset"].([]any)
 	if !ok {
 		return nil, nil
@@ -232,7 +246,10 @@ func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.Dev
 
 	var presets []camera.PTZPreset
 	for _, p := range presetList {
-		pm := p.(map[string]any)
+		pm, ok := p.(map[string]any)
+		if !ok {
+			continue
+		}
 		presets = append(presets, camera.PTZPreset{
 			ID:   fmt.Sprintf("%v", pm["id"]),
 			Name: strVal(pm, "name"),
@@ -255,8 +272,10 @@ func (a *Adapter) SystemTime(ctx context.Context, addr string, creds camera.Devi
 		return time.Time{}, err
 	}
 
-	val := resp["value"].(map[string]any)
-	t := val["Time"].(map[string]any)
+	t, err := nestedMap(resp, "value", "Time")
+	if err != nil {
+		return time.Time{}, fmt.Errorf("reolink: GetTime: %w", err)
+	}
 
 	return time.Date(
 		intVal(t, "year"), time.Month(intVal(t, "mon")), intVal(t, "day"),
@@ -312,11 +331,14 @@ func doRPC(ctx context.Context, addr string, creds camera.DeviceCredentials, cmd
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respData, _ := io.ReadAll(resp.Body)
+	respData, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("reolink: %w", err)
+	}
 
 	var result []map[string]any
 	if err := json.Unmarshal(respData, &result); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("reolink: decode %s response: %w", cmd, err)
 	}
 
 	if len(result) == 0 {
@@ -338,7 +360,10 @@ func login(ctx context.Context, addr string, creds camera.DeviceCredentials) (st
 		},
 	}}
 
-	data, _ := json.Marshal(loginBody)
+	data, err := json.Marshal(loginBody)
+	if err != nil {
+		return "", fmt.Errorf("reolink: encode login body: %w", err)
+	}
 	url := fmt.Sprintf("http://%s/cgi-bin/api.cgi?cmd=Login", addr)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(data))
 	if err != nil {
@@ -353,10 +378,13 @@ func login(ctx context.Context, addr string, creds camera.DeviceCredentials) (st
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respData, _ := io.ReadAll(resp.Body)
+	respData, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return "", fmt.Errorf("reolink: login: %w", err)
+	}
 	var result []map[string]any
 	if err := json.Unmarshal(respData, &result); err != nil {
-		return "", err
+		return "", fmt.Errorf("reolink: decode login response: %w", err)
 	}
 
 	if len(result) == 0 {
@@ -372,6 +400,22 @@ func login(ctx context.Context, addr string, creds camera.DeviceCredentials) (st
 		return "", fmt.Errorf("login failed: no token")
 	}
 	return strVal(token, "name"), nil
+}
+
+// nestedMap walks a chain of map[string]any keys, returning a typed error if
+// any step is missing or not a nested object. It replaces the previous
+// panic-on-mismatch `.(map[string]any)` casts that crashed the process on
+// unexpected Reolink response shapes.
+func nestedMap(m map[string]any, path ...string) (map[string]any, error) {
+	current := m
+	for _, key := range path {
+		next, ok := current[key].(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("missing or non-object field %q", key)
+		}
+		current = next
+	}
+	return current, nil
 }
 
 func strVal(m map[string]any, key string) string {

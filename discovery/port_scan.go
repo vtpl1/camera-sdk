@@ -24,37 +24,46 @@ func NewPortScanProber(log camera.Logger) *PortScanProber {
 func (p *PortScanProber) Method() camera.DiscoveryMethod { return camera.DiscoveryPortScan }
 
 // portScanState holds shared mutable state for a port scan run.
+// It deliberately does not hold a context or results channel: both are passed
+// as arguments to recordAndEmit so context lifetime is not tied to the struct.
 type portScanState struct {
 	mu      sync.Mutex
 	ipPorts map[string][]int
 	emitted map[string]bool
-	ctx     context.Context
-	results chan<- *camera.DiscoveredDevice
 }
 
-func (s *portScanState) recordAndEmit(ipStr string, port int) {
+// recordAndEmit appends port to the IP's record and, if this is the first
+// observation of that IP, builds and emits a device snapshot. The channel
+// send happens outside the lock so a slow consumer cannot block other probers.
+func (s *portScanState) recordAndEmit(ctx context.Context, results chan<- *camera.DiscoveredDevice, ipStr string, port int) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	s.ipPorts[ipStr] = append(s.ipPorts[ipStr], port)
-	if !s.emitted[ipStr] {
+	firstTime := !s.emitted[ipStr]
+	if firstTime {
 		s.emitted[ipStr] = true
-		s.emitDevice(ipStr)
+	}
+	portsSnapshot := append([]int(nil), s.ipPorts[ipStr]...)
+	s.mu.Unlock()
+
+	if firstTime {
+		emitDevice(ctx, results, ipStr, portsSnapshot)
 	}
 }
 
-func (s *portScanState) emitDevice(ipStr string) {
-	openPorts := s.ipPorts[ipStr]
+// emitDevice builds a DiscoveredDevice from the given open ports and sends it
+// on results, abandoning the send if ctx is canceled. openPorts must already
+// be a caller-owned copy — emitDevice stores it directly in the device struct.
+func emitDevice(ctx context.Context, results chan<- *camera.DiscoveredDevice, ipStr string, openPorts []int) {
 	dev := &camera.DiscoveredDevice{
 		IPAddress:    ipStr,
 		Methods:      []camera.DiscoveryMethod{camera.DiscoveryPortScan},
-		OpenPorts:    append([]int{}, openPorts...),
+		OpenPorts:    openPorts,
 		DiscoveredAt: time.Now().UTC(),
 	}
 	classifyPorts(dev, openPorts)
 	select {
-	case s.results <- dev:
-	case <-s.ctx.Done():
+	case results <- dev:
+	case <-ctx.Done():
 	}
 }
 
@@ -102,8 +111,6 @@ func (p *PortScanProber) Probe(ctx context.Context, cfg *camera.DiscoveryConfig,
 	state := &portScanState{
 		ipPorts: make(map[string][]int),
 		emitted: make(map[string]bool),
-		ctx:     ctx,
-		results: results,
 	}
 	sem := make(chan struct{}, maxConcurrent)
 
@@ -123,7 +130,7 @@ func (p *PortScanProber) Probe(ctx context.Context, cfg *camera.DiscoveryConfig,
 					return
 				}
 				_ = conn.Close()
-				state.recordAndEmit(ipStr, port)
+				state.recordAndEmit(ctx, results, ipStr, port)
 			}(ip.String(), port)
 		}
 	}
@@ -131,13 +138,22 @@ func (p *PortScanProber) Probe(ctx context.Context, cfg *camera.DiscoveryConfig,
 	wg.Wait()
 
 	// Re-emit IPs that found additional ports after the initial emit.
-	for ipStr := range state.ipPorts {
+	// Snapshot under the lock first so the subsequent channel sends do not
+	// run while holding the mutex.
+	state.mu.Lock()
+	reemit := make(map[string][]int, len(state.ipPorts))
+	for ipStr, openPorts := range state.ipPorts {
+		if len(openPorts) > 1 {
+			reemit[ipStr] = append([]int(nil), openPorts...)
+		}
+	}
+	state.mu.Unlock()
+
+	for ipStr, openPorts := range reemit {
 		if ctx.Err() != nil {
 			return
 		}
-		if len(state.ipPorts[ipStr]) > 1 {
-			state.emitDevice(ipStr)
-		}
+		emitDevice(ctx, results, ipStr, openPorts)
 	}
 
 	p.log.Infof("port scan complete: scanned %d hosts x %d ports", len(ips), len(ports))

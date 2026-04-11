@@ -4,12 +4,12 @@ package axis
 import (
 	"context"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/vtpl1/camera-sdk/camera"
+	"github.com/vtpl1/camera-sdk/internal/httpx"
 )
 
 // Adapter implements the DeviceAdapter interface using Axis VAPIX CGI protocol.
@@ -254,7 +254,10 @@ func doVAPIX(ctx context.Context, addr string, creds camera.DeviceCredentials, p
 		return nil, fmt.Errorf("401 unauthorized")
 	}
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("axis: %w", err)
+	}
 	return parseVAPIXResponse(string(data)), nil
 }
 

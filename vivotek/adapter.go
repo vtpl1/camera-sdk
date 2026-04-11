@@ -7,13 +7,13 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/vtpl1/camera-sdk/camera"
+	"github.com/vtpl1/camera-sdk/internal/httpx"
 )
 
 // Adapter implements the DeviceAdapter interface using Vivotek's VAPIX-like
@@ -323,7 +323,10 @@ func doCGI(ctx context.Context, addr string, creds camera.DeviceCredentials, pat
 		return nil, fmt.Errorf("401 unauthorized")
 	}
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("vivotek: %w", err)
+	}
 	return parseKV(string(data)), nil
 }
 

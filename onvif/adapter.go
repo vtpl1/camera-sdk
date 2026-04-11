@@ -10,13 +10,13 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/vtpl1/camera-sdk/camera"
+	"github.com/vtpl1/camera-sdk/internal/httpx"
 )
 
 // Adapter implements the DeviceAdapter interface using ONVIF SOAP/WS-Security protocol.
@@ -37,7 +37,10 @@ func (a *Adapter) DeviceInfo(ctx context.Context, addr string, creds camera.Devi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, classifyError("DeviceInfo", err)
+	}
 	info := &camera.DeviceInfo{
 		Manufacturer: extractXMLTag(string(data), "Manufacturer"),
 		Model:        extractXMLTag(string(data), "Model"),
@@ -71,8 +74,11 @@ func (a *Adapter) StreamProfiles(ctx context.Context, addr string, creds camera.
 		if err != nil {
 			continue
 		}
-		uriData, _ := io.ReadAll(uriResp.Body)
+		uriData, readErr := httpx.ReadAll(uriResp.Body)
 		_ = uriResp.Body.Close()
+		if readErr != nil {
+			continue
+		}
 
 		uri := extractXMLTag(string(uriData), "Uri")
 		label := "main"
@@ -97,19 +103,20 @@ func (a *Adapter) discoverMediaServiceURLs(ctx context.Context, addr string, cre
 
 	var discovered []string
 	if err == nil {
-		data, _ := io.ReadAll(resp.Body)
+		data, readErr := httpx.ReadAll(resp.Body)
 		_ = resp.Body.Close()
-
-		xaddrs := extractXMLTags(string(data), "XAddr")
-		for _, x := range xaddrs {
-			if !strings.HasPrefix(x, "http") {
-				continue
-			}
-			lower := strings.ToLower(x)
-			if strings.Contains(lower, "media") {
-				discovered = append([]string{x}, discovered...)
-			} else if !containsString(discovered, x) {
-				discovered = append(discovered, x)
+		if readErr == nil {
+			xaddrs := extractXMLTags(string(data), "XAddr")
+			for _, x := range xaddrs {
+				if !strings.HasPrefix(x, "http") {
+					continue
+				}
+				lower := strings.ToLower(x)
+				if strings.Contains(lower, "media") {
+					discovered = append([]string{x}, discovered...)
+				} else if !containsString(discovered, x) {
+					discovered = append(discovered, x)
+				}
 			}
 		}
 	}
@@ -138,22 +145,26 @@ func (a *Adapter) getProfileTokens(ctx context.Context, urls []string, creds cam
 		body := soapEnvelope(creds, `<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>`)
 		resp, err := doSOAPWithCreds(ctx, mURL, body, creds.Username, creds.Password)
 		if err == nil {
-			data, _ := io.ReadAll(resp.Body)
+			data, readErr := httpx.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			tokens := extractXMLAttributes(string(data), "Profiles", "token")
-			if len(tokens) > 0 {
-				return tokens, mURL
+			if readErr == nil {
+				tokens := extractXMLAttributes(string(data), "Profiles", "token")
+				if len(tokens) > 0 {
+					return tokens, mURL
+				}
 			}
 		}
 
 		body = soapEnvelope(creds, `<GetProfiles xmlns="http://www.onvif.org/ver20/media/wsdl"/>`)
 		resp, err = doSOAPWithCreds(ctx, mURL, body, creds.Username, creds.Password)
 		if err == nil {
-			data, _ := io.ReadAll(resp.Body)
+			data, readErr := httpx.ReadAll(resp.Body)
 			_ = resp.Body.Close()
-			tokens := extractXMLAttributes(string(data), "Profiles", "token")
-			if len(tokens) > 0 {
-				return tokens, mURL
+			if readErr == nil {
+				tokens := extractXMLAttributes(string(data), "Profiles", "token")
+				if len(tokens) > 0 {
+					return tokens, mURL
+				}
 			}
 		}
 	}
@@ -173,7 +184,10 @@ func (a *Adapter) VideoEncoderConfig(ctx context.Context, addr string, creds cam
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, classifyError("VideoEncoderConfig", err)
+	}
 	s := string(data)
 
 	cfg := &camera.VideoEncoderConfig{ProfileID: profileID}
@@ -233,7 +247,10 @@ func (a *Adapter) NetworkConfig(ctx context.Context, addr string, creds camera.D
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, classifyError("NetworkConfig", err)
+	}
 	cfg := &camera.NetworkConfig{
 		IPAddress: extractXMLTag(string(data), "Address"),
 	}
@@ -269,7 +286,10 @@ func (a *Adapter) ImagingSettings(ctx context.Context, addr string, creds camera
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, classifyError("ImagingSettings", err)
+	}
 	s := string(data)
 
 	settings := &camera.ImagingSettings{}
@@ -346,7 +366,10 @@ func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.Dev
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return nil, classifyError("ListPresets", err)
+	}
 	tokens := extractXMLAttributes(string(data), "Preset", "token")
 	names := extractXMLTags(string(data), "Name")
 
@@ -385,7 +408,10 @@ func (a *Adapter) SystemTime(ctx context.Context, addr string, creds camera.Devi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, _ := io.ReadAll(resp.Body)
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return time.Time{}, classifyError("SystemTime", err)
+	}
 	s := string(data)
 
 	var year, month, day, hour, minute, second int

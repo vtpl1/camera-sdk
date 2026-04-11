@@ -36,11 +36,22 @@ linters:
     - godot          # Comments end with a period.
     - nolintlint     # //nolint must specify linter and reason.
 
+    # Safety gates — catch SDK-specific foot-guns automatically.
+    - containedctx   # No context.Context stored in structs.
+    - bodyclose      # Every *http.Response body is Closed.
+    - noctx          # HTTP requests must carry a context.
+    - wastedassign   # Flag assignments whose value is never read.
+
     # Modern Go.
     - copyloopvar    # Flag stale v := v loop copies (unnecessary since Go 1.22).
     - modernize      # Suggest slices.Contains, strings.Cut, wg.Go, etc.
 
   settings:
+    # --- errcheck: flag unchecked type assertions so malformed device
+    #     responses cannot panic the process (e.g. reolink JSON shape drift). ---
+    errcheck:
+      check-type-assertions: true
+
     # --- govet: enable all analyzers except fieldalignment ---
     govet:
       enable-all: true

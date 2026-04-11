@@ -17,6 +17,11 @@ type Engine struct {
 }
 
 // Prober is the interface each discovery method implements.
+//
+// Implementations must not panic: the engine recovers panics in its own
+// forwarding goroutines and logs them, but a panic inside Probe still
+// prevents that prober from completing its scan. Treat any programmer error
+// the same as any other error and return cleanly.
 type Prober interface {
 	// Method returns the discovery method identifier.
 	Method() camera.DiscoveryMethod
@@ -93,10 +98,21 @@ func (e *Engine) runProbers(ctx context.Context, cfg *camera.DiscoveryConfig) <-
 		if !e.isMethodEnabled(p.Method(), cfg) {
 			continue
 		}
+		method := p.Method()
 		wg.Go(func() {
+			defer func() {
+				if r := recover(); r != nil {
+					e.log.Errorf("discovery: forwarder for %s panicked: %v", method, r)
+				}
+			}()
 			probeCh := make(chan *camera.DiscoveredDevice, 64)
 			go func() {
 				defer close(probeCh)
+				defer func() {
+					if r := recover(); r != nil {
+						e.log.Errorf("discovery: prober %s panicked: %v", method, r)
+					}
+				}()
 				p.Probe(ctx, cfg, probeCh)
 			}()
 			// Forward results to rawResults. On context cancel, drain probeCh

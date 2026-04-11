@@ -1,4 +1,4 @@
-.PHONY: build lint test test-cover fmt vet clean discover
+.PHONY: build lint test test-cover fmt vet vuln check clean discover
 
 # Build all packages and the CLI binary.
 build:
@@ -26,6 +26,14 @@ fmt:
 # Run go vet.
 vet:
 	go vet ./...
+
+# Scan dependencies and stdlib for known vulnerabilities.
+# Required by GO_CODING_STYLE_GUIDE.md §2 non-negotiable #11.
+vuln:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+# Aggregate check target for CI: build, vet, lint, test, vuln scan.
+check: build vet lint test vuln
 
 # Remove build artifacts.
 clean:

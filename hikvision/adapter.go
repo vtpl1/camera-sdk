@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/vtpl1/camera-sdk/camera"
+	"github.com/vtpl1/camera-sdk/internal/httpx"
 )
 
 // Adapter implements the DeviceAdapter interface using Hikvision ISAPI REST/XML protocol.
@@ -40,7 +41,9 @@ func (a *Adapter) DeviceInfo(ctx context.Context, addr string, creds camera.Devi
 		HardwareVersion string   `xml:"hardwareVersion"`
 	}
 	var devXML devInfoXML
-	_ = xml.Unmarshal(data, &devXML)
+	if err := xml.Unmarshal(data, &devXML); err != nil {
+		return nil, fmt.Errorf("hikvision: decode device info: %w", err)
+	}
 
 	return &camera.DeviceInfo{
 		Manufacturer: "Hikvision",
@@ -67,7 +70,9 @@ func (a *Adapter) StreamProfiles(ctx context.Context, addr string, creds camera.
 		Channels []channelXML `xml:"StreamingChannel"`
 	}
 	var channels channelListXML
-	_ = xml.Unmarshal(data, &channels)
+	if err := xml.Unmarshal(data, &channels); err != nil {
+		return nil, fmt.Errorf("hikvision: decode streaming channels: %w", err)
+	}
 
 	var profiles []camera.StreamProfile
 	for _, ch := range channels.Channels {
@@ -106,7 +111,9 @@ func (a *Adapter) VideoEncoderConfig(ctx context.Context, addr string, creds cam
 		Quality   int    `xml:"Video>fixedQuality"`
 	}
 	var v videoXML
-	_ = xml.Unmarshal(data, &v)
+	if err := xml.Unmarshal(data, &v); err != nil {
+		return nil, fmt.Errorf("hikvision: decode video encoder: %w", err)
+	}
 
 	codec := camera.CodecH264
 	if strings.Contains(strings.ToLower(v.Codec), "265") {
@@ -163,7 +170,9 @@ func (a *Adapter) NetworkConfig(ctx context.Context, addr string, creds camera.D
 		Hostname string `xml:"Discovery>UPnP>name"`
 	}
 	var n networkXML
-	_ = xml.Unmarshal(data, &n)
+	if err := xml.Unmarshal(data, &n); err != nil {
+		return nil, fmt.Errorf("hikvision: decode network interface: %w", err)
+	}
 
 	return &camera.NetworkConfig{
 		IPAddress:   n.IP,
@@ -208,7 +217,9 @@ func (a *Adapter) ImagingSettings(ctx context.Context, addr string, creds camera
 		Sharpness  int `xml:"ImageChannel>sharpnessLevel"`
 	}
 	var img imageXML
-	_ = xml.Unmarshal(data, &img)
+	if err := xml.Unmarshal(data, &img); err != nil {
+		return nil, fmt.Errorf("hikvision: decode imaging settings: %w", err)
+	}
 
 	return &camera.ImagingSettings{
 		Brightness: float64(img.Brightness),
@@ -264,7 +275,9 @@ func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.Dev
 		Presets []presetXML `xml:"PTZPreset"`
 	}
 	var presets presetListXML
-	_ = xml.Unmarshal(data, &presets)
+	if err := xml.Unmarshal(data, &presets); err != nil {
+		return nil, fmt.Errorf("hikvision: decode presets: %w", err)
+	}
 
 	var result []camera.PTZPreset
 	for _, p := range presets.Presets {
@@ -290,7 +303,9 @@ func (a *Adapter) SystemTime(ctx context.Context, addr string, creds camera.Devi
 		LocalTime string `xml:"localTime"`
 	}
 	var t timeXML
-	_ = xml.Unmarshal(data, &t)
+	if err = xml.Unmarshal(data, &t); err != nil {
+		return time.Time{}, fmt.Errorf("hikvision: decode system time: %w", err)
+	}
 
 	parsed, err := time.Parse("2006-01-02T15:04:05Z", t.LocalTime)
 	if err != nil {
@@ -338,7 +353,7 @@ func doISAPI(ctx context.Context, addr string, creds camera.DeviceCredentials, m
 		return nil, fmt.Errorf("isapi error: %d", resp.StatusCode)
 	}
 
-	return io.ReadAll(resp.Body)
+	return httpx.ReadAll(resp.Body)
 }
 
 var _ camera.DeviceAdapter = (*Adapter)(nil)

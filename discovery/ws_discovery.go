@@ -64,7 +64,7 @@ func (p *WSDiscoveryProber) Probe(ctx context.Context, cfg *camera.DiscoveryConf
 			break
 		}
 
-		dev := parseWSDiscoveryResponse(buf[:n], addr.(*net.UDPAddr).IP.String())
+		dev := parseWSDiscoveryResponse(buf[:n], addrIP(addr))
 		if dev != nil {
 			select {
 			case results <- dev:
