@@ -2,6 +2,7 @@
 package onvif
 
 import (
+	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
@@ -10,6 +11,8 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"html"
+	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -80,7 +83,7 @@ func (a *Adapter) StreamProfiles(ctx context.Context, addr string, creds camera.
 			continue
 		}
 
-		uri := extractXMLTag(string(uriData), "Uri")
+		uri := html.UnescapeString(extractXMLTag(string(uriData), "Uri"))
 		label := "main"
 		if i > 0 {
 			label = "sub"
@@ -526,17 +529,31 @@ func doSOAPWithCreds(ctx context.Context, url, body, username, password string) 
 		challenge := resp.Header.Get("WWW-Authenticate")
 
 		if strings.HasPrefix(challenge, "Digest ") {
-			return doDigestAuth(reqCtx, client, url, body, username, password, challenge)
+			resp, err = doDigestAuth(reqCtx, client, url, body, username, password, challenge)
+		} else {
+			var req2 *http.Request
+			req2, err = http.NewRequestWithContext(reqCtx, http.MethodPost, url, strings.NewReader(body))
+			if err == nil {
+				req2.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+				req2.SetBasicAuth(username, password)
+				resp, err = client.Do(req2)
+			}
 		}
-		req2, err2 := http.NewRequestWithContext(reqCtx, http.MethodPost, url, strings.NewReader(body))
-		if err2 != nil {
-			return nil, err2
+		if err != nil {
+			return nil, err
 		}
-		req2.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
-		req2.SetBasicAuth(username, password)
-		return client.Do(req2)
 	}
 
+	// Drain the body now while reqCtx is still alive, then hand back a
+	// response whose Body is an in-memory reader. Without this the
+	// deferred cancel() above invalidates resp.Body for the caller and
+	// every subsequent ReadAll fails with "context canceled".
+	data, err := httpx.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil {
+		return nil, fmt.Errorf("read soap response body: %w", err)
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(data))
 	return resp, nil
 }
 
