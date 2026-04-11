@@ -13,9 +13,12 @@ import (
 	"fmt"
 	"html"
 	"io"
+	"net"
 	"net/http"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/vtpl1/camera-sdk/camera"
@@ -23,7 +26,13 @@ import (
 )
 
 // Adapter implements the DeviceAdapter interface using ONVIF SOAP/WS-Security protocol.
-type Adapter struct{}
+type Adapter struct {
+	// portCache memoises the result of resolveAddr per host so a probe
+	// only happens once per (host, adapter) pair. The map values are the
+	// addr-with-port string the rest of the adapter should use, e.g.
+	// "172.16.0.8:8000" for a camera whose ONVIF service is on 8000.
+	portCache sync.Map
+}
 
 // New creates a new ONVIF protocol adapter.
 func New() *Adapter { return &Adapter{} }
@@ -31,8 +40,75 @@ func New() *Adapter { return &Adapter{} }
 // Vendor returns the ONVIF vendor type.
 func (a *Adapter) Vendor() camera.VendorType { return camera.VendorONVIF }
 
+// onvifPortCandidates lists the addr suffixes the adapter probes when no
+// explicit port is supplied. Order matters: the default :80 (no suffix)
+// comes first because it works for the majority of cameras; the rest are
+// the well-known alternates seen in the wild.
+//
+//   - 8000: Infinova IPCs, some Hikvision NVRs, several XMEye-derived OEMs
+//   - 8080: a handful of Sony / older HD cameras
+//   - 2020: Avigilon
+//   - 8899: bare XMEye IPCs
+var onvifAlternatePorts = []string{"8000", "8080", "2020", "8899"}
+
+// resolveAddr returns addr with an explicit port that is known to host an
+// ONVIF service. If addr already includes a port, it is returned unchanged.
+// Otherwise the adapter probes the default HTTP port followed by the entries
+// in onvifAlternatePorts and caches whichever one responds first; subsequent
+// calls for the same host hit the cache. If nothing responds, the original
+// addr is cached and returned so the caller can produce a meaningful error
+// from the regular code path.
+func (a *Adapter) resolveAddr(ctx context.Context, addr string, creds camera.DeviceCredentials) string {
+	if _, _, err := net.SplitHostPort(addr); err == nil {
+		return addr // explicit port — caller knows best
+	}
+	if cached, ok := a.portCache.Load(addr); ok {
+		if s, ok := cached.(string); ok {
+			return s
+		}
+	}
+
+	candidates := make([]string, 0, len(onvifAlternatePorts)+1)
+	candidates = append(candidates, addr) // implicit :80
+	for _, port := range onvifAlternatePorts {
+		candidates = append(candidates, addr+":"+port)
+	}
+
+	for _, candidate := range candidates {
+		if a.onvifReachable(ctx, candidate, creds) {
+			a.portCache.Store(addr, candidate)
+			return candidate
+		}
+	}
+
+	a.portCache.Store(addr, addr)
+	return addr
+}
+
+// onvifReachable returns true if a short GetDeviceInformation probe to addr
+// produces any response that suggests the ONVIF service exists at this
+// host:port — including SOAP-level auth faults (HTTP 400 / 401), not just
+// 200 OK. This way an authentication mismatch on the right port is
+// distinguishable from "wrong port entirely".
+func (a *Adapter) onvifReachable(ctx context.Context, addr string, creds camera.DeviceCredentials) bool {
+	probeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	body := soapEnvelope(creds, `<GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>`)
+	resp, err := doSOAPWithCreds(probeCtx, deviceServiceURL(addr), body, creds.Username, creds.Password)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusUnauthorized:
+		return true
+	}
+	return false
+}
+
 // DeviceInfo retrieves device information via ONVIF SOAP.
 func (a *Adapter) DeviceInfo(ctx context.Context, addr string, creds camera.DeviceCredentials) (*camera.DeviceInfo, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<GetDeviceInformation xmlns="http://www.onvif.org/ver10/device/wsdl"/>`)
 	resp, err := doSOAP(ctx, deviceServiceURL(addr), body)
 	if err != nil {
@@ -40,26 +116,46 @@ func (a *Adapter) DeviceInfo(ctx context.Context, addr string, creds camera.Devi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := httpx.ReadAll(resp.Body)
+	data, err := readSOAPBody(resp)
 	if err != nil {
 		return nil, classifyError("DeviceInfo", err)
 	}
 	info := &camera.DeviceInfo{
-		Manufacturer: extractXMLTag(string(data), "Manufacturer"),
-		Model:        extractXMLTag(string(data), "Model"),
-		Firmware:     extractXMLTag(string(data), "FirmwareVersion"),
-		SerialNumber: extractXMLTag(string(data), "SerialNumber"),
-		HardwareID:   extractXMLTag(string(data), "HardwareId"),
+		Manufacturer: extractXMLTag(data, "Manufacturer"),
+		Model:        extractXMLTag(data, "Model"),
+		Firmware:     extractXMLTag(data, "FirmwareVersion"),
+		SerialNumber: extractXMLTag(data, "SerialNumber"),
+		HardwareID:   extractXMLTag(data, "HardwareId"),
 	}
 
 	return info, nil
 }
 
+// readSOAPBody reads and returns the SOAP response body as a string. If
+// the body contains a SOAP env:Fault, the fault is returned as the error
+// so the caller can short-circuit instead of producing an empty result
+// from a missing-element parse.
+func readSOAPBody(resp *http.Response) (string, error) {
+	data, err := httpx.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	s := string(data)
+	if fault := parseSOAPFault(s); fault != nil {
+		return s, fault
+	}
+	return s, nil
+}
+
 // StreamProfiles returns available streaming profiles via ONVIF media service.
 func (a *Adapter) StreamProfiles(ctx context.Context, addr string, creds camera.DeviceCredentials) ([]camera.StreamProfile, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	mediaURLs := a.discoverMediaServiceURLs(ctx, addr, creds)
-	profileTokens, workingURL := a.getProfileTokens(ctx, mediaURLs, creds)
+	profileTokens, workingURL, faultErr := a.getProfileTokens(ctx, mediaURLs, creds)
 	if len(profileTokens) == 0 {
+		if faultErr != nil {
+			return nil, classifyError("StreamProfiles", faultErr)
+		}
 		return nil, nil
 	}
 
@@ -101,25 +197,16 @@ func (a *Adapter) StreamProfiles(ctx context.Context, addr string, creds camera.
 }
 
 func (a *Adapter) discoverMediaServiceURLs(ctx context.Context, addr string, creds camera.DeviceCredentials) []string {
-	body := soapEnvelope(creds, `<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl"><Category>All</Category></GetCapabilities>`)
-	resp, err := doSOAPWithCreds(ctx, deviceServiceURL(addr), body, creds.Username, creds.Password)
-
-	var discovered []string
-	if err == nil {
-		data, readErr := httpx.ReadAll(resp.Body)
-		_ = resp.Body.Close()
-		if readErr == nil {
-			xaddrs := extractXMLTags(string(data), "XAddr")
-			for _, x := range xaddrs {
-				if !strings.HasPrefix(x, "http") {
-					continue
-				}
-				lower := strings.ToLower(x)
-				if strings.Contains(lower, "media") {
-					discovered = append([]string{x}, discovered...)
-				} else if !containsString(discovered, x) {
-					discovered = append(discovered, x)
-				}
+	// Try GetCapabilities without Category first (older Vivotek firmware
+	// rejects "<Category>All</Category>" with ter:Namespace; modern
+	// cameras default to All when the element is omitted). If that
+	// returns nothing useful, fall back to the explicit Category form.
+	discovered := a.fetchXAddrs(ctx, addr, creds, "")
+	if !containsMediaXAddr(discovered) {
+		fallback := a.fetchXAddrs(ctx, addr, creds, `<Category>All</Category>`)
+		for _, x := range fallback {
+			if !containsString(discovered, x) {
+				discovered = append(discovered, x)
 			}
 		}
 	}
@@ -143,40 +230,95 @@ func containsString(ss []string, s string) bool {
 	return slices.Contains(ss, s)
 }
 
-func (a *Adapter) getProfileTokens(ctx context.Context, urls []string, creds camera.DeviceCredentials) ([]string, string) {
-	for _, mURL := range urls {
-		body := soapEnvelope(creds, `<GetProfiles xmlns="http://www.onvif.org/ver10/media/wsdl"/>`)
-		resp, err := doSOAPWithCreds(ctx, mURL, body, creds.Username, creds.Password)
-		if err == nil {
-			data, readErr := httpx.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if readErr == nil {
-				tokens := extractXMLAttributes(string(data), "Profiles", "token")
-				if len(tokens) > 0 {
-					return tokens, mURL
-				}
-			}
+// fetchXAddrs sends a GetCapabilities request whose body element is
+// "<GetCapabilities>" + categoryFragment + "</GetCapabilities>" and parses
+// XAddr URLs out of the response. The categoryFragment is empty for the
+// "no Category element" form and "<Category>All</Category>" for the
+// strict form. Returns an empty slice on any error or fault.
+func (a *Adapter) fetchXAddrs(ctx context.Context, addr string, creds camera.DeviceCredentials, categoryFragment string) []string {
+	body := soapEnvelope(creds, `<GetCapabilities xmlns="http://www.onvif.org/ver10/device/wsdl">`+categoryFragment+`</GetCapabilities>`)
+	resp, err := doSOAPWithCreds(ctx, deviceServiceURL(addr), body, creds.Username, creds.Password)
+	if err != nil {
+		return nil
+	}
+	data, readErr := readSOAPBody(resp)
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return nil
+	}
+	xaddrs := extractXMLTags(data, "XAddr")
+	out := make([]string, 0, len(xaddrs))
+	for _, x := range xaddrs {
+		if !strings.HasPrefix(x, "http") {
+			continue
 		}
+		if strings.Contains(strings.ToLower(x), "media") {
+			out = append([]string{x}, out...) // media services first
+		} else if !containsString(out, x) {
+			out = append(out, x)
+		}
+	}
+	return out
+}
 
-		body = soapEnvelope(creds, `<GetProfiles xmlns="http://www.onvif.org/ver20/media/wsdl"/>`)
-		resp, err = doSOAPWithCreds(ctx, mURL, body, creds.Username, creds.Password)
-		if err == nil {
-			data, readErr := httpx.ReadAll(resp.Body)
-			_ = resp.Body.Close()
-			if readErr == nil {
-				tokens := extractXMLAttributes(string(data), "Profiles", "token")
-				if len(tokens) > 0 {
-					return tokens, mURL
-				}
+// containsMediaXAddr reports whether any URL in xaddrs looks like an ONVIF
+// media-service endpoint. Used to decide whether the no-Category
+// GetCapabilities response was good enough to skip the strict-Category retry.
+func containsMediaXAddr(xaddrs []string) bool {
+	for _, x := range xaddrs {
+		if strings.Contains(strings.ToLower(x), "media") {
+			return true
+		}
+	}
+	return false
+}
+
+// getProfileTokens iterates the candidate media-service URLs and returns
+// the first non-empty list of profile tokens it can extract, along with
+// the URL that produced them. When no URL yields tokens, the last SOAP
+// fault encountered is returned as an error so the caller can surface
+// "ter:NotAuthorized" instead of an empty result.
+func (a *Adapter) getProfileTokens(ctx context.Context, urls []string, creds camera.DeviceCredentials) ([]string, string, error) {
+	var lastFault error
+	tryNamespace := func(mURL, ns string) ([]string, error) {
+		body := soapEnvelope(creds, `<GetProfiles xmlns="`+ns+`"/>`)
+		resp, err := doSOAPWithCreds(ctx, mURL, body, creds.Username, creds.Password)
+		if err != nil {
+			return nil, nil
+		}
+		data, readErr := httpx.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil {
+			return nil, nil
+		}
+		s := string(data)
+		if fault := parseSOAPFault(s); fault != nil {
+			return nil, fault
+		}
+		return extractXMLAttributes(s, "Profiles", "token"), nil
+	}
+
+	for _, mURL := range urls {
+		for _, ns := range []string{
+			"http://www.onvif.org/ver10/media/wsdl",
+			"http://www.onvif.org/ver20/media/wsdl",
+		} {
+			tokens, fault := tryNamespace(mURL, ns)
+			if len(tokens) > 0 {
+				return tokens, mURL, nil
+			}
+			if fault != nil {
+				lastFault = fault
 			}
 		}
 	}
 
-	return nil, ""
+	return nil, "", lastFault
 }
 
 // VideoEncoderConfig retrieves video encoder settings for a profile.
 func (a *Adapter) VideoEncoderConfig(ctx context.Context, addr string, creds camera.DeviceCredentials, profileID string) (*camera.VideoEncoderConfig, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, fmt.Sprintf(
 		`<GetVideoEncoderConfiguration xmlns="http://www.onvif.org/ver10/media/wsdl">
 			<ConfigurationToken>%s</ConfigurationToken>
@@ -187,11 +329,10 @@ func (a *Adapter) VideoEncoderConfig(ctx context.Context, addr string, creds cam
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := httpx.ReadAll(resp.Body)
+	s, err := readSOAPBody(resp)
 	if err != nil {
 		return nil, classifyError("VideoEncoderConfig", err)
 	}
-	s := string(data)
 
 	cfg := &camera.VideoEncoderConfig{ProfileID: profileID}
 
@@ -215,6 +356,7 @@ func (a *Adapter) VideoEncoderConfig(ctx context.Context, addr string, creds cam
 
 // SetVideoEncoderConfig applies video encoder settings for a profile.
 func (a *Adapter) SetVideoEncoderConfig(ctx context.Context, addr string, creds camera.DeviceCredentials, profileID string, cfg *camera.VideoEncoderConfig) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	encoding := "H264"
 	if cfg.Codec == camera.CodecH265 {
 		encoding = "H265"
@@ -243,6 +385,7 @@ func (a *Adapter) SetVideoEncoderConfig(ctx context.Context, addr string, creds 
 
 // NetworkConfig retrieves network interface settings.
 func (a *Adapter) NetworkConfig(ctx context.Context, addr string, creds camera.DeviceCredentials) (*camera.NetworkConfig, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<GetNetworkInterfaces xmlns="http://www.onvif.org/ver10/device/wsdl"/>`)
 	resp, err := doSOAP(ctx, deviceServiceURL(addr), body)
 	if err != nil {
@@ -250,12 +393,12 @@ func (a *Adapter) NetworkConfig(ctx context.Context, addr string, creds camera.D
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := httpx.ReadAll(resp.Body)
+	data, err := readSOAPBody(resp)
 	if err != nil {
 		return nil, classifyError("NetworkConfig", err)
 	}
 	cfg := &camera.NetworkConfig{
-		IPAddress: extractXMLTag(string(data), "Address"),
+		IPAddress: extractXMLTag(data, "Address"),
 	}
 
 	return cfg, nil
@@ -263,6 +406,7 @@ func (a *Adapter) NetworkConfig(ctx context.Context, addr string, creds camera.D
 
 // SetNetworkConfig applies network interface settings.
 func (a *Adapter) SetNetworkConfig(ctx context.Context, addr string, creds camera.DeviceCredentials, cfg *camera.NetworkConfig) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, fmt.Sprintf(
 		`<SetNetworkInterfaces xmlns="http://www.onvif.org/ver10/device/wsdl">
 			<InterfaceToken>eth0</InterfaceToken>
@@ -280,6 +424,7 @@ func (a *Adapter) SetNetworkConfig(ctx context.Context, addr string, creds camer
 
 // ImagingSettings retrieves image quality settings.
 func (a *Adapter) ImagingSettings(ctx context.Context, addr string, creds camera.DeviceCredentials) (*camera.ImagingSettings, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<GetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
 		<VideoSourceToken>VideoSource_1</VideoSourceToken>
 	</GetImagingSettings>`)
@@ -289,11 +434,10 @@ func (a *Adapter) ImagingSettings(ctx context.Context, addr string, creds camera
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := httpx.ReadAll(resp.Body)
+	s, err := readSOAPBody(resp)
 	if err != nil {
 		return nil, classifyError("ImagingSettings", err)
 	}
-	s := string(data)
 
 	settings := &camera.ImagingSettings{}
 	_, _ = fmt.Sscanf(extractXMLTag(s, "Brightness"), "%f", &settings.Brightness)
@@ -306,6 +450,7 @@ func (a *Adapter) ImagingSettings(ctx context.Context, addr string, creds camera
 
 // SetImagingSettings applies image quality settings.
 func (a *Adapter) SetImagingSettings(ctx context.Context, addr string, creds camera.DeviceCredentials, settings *camera.ImagingSettings) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, fmt.Sprintf(
 		`<SetImagingSettings xmlns="http://www.onvif.org/ver20/imaging/wsdl">
 			<VideoSourceToken>VideoSource_1</VideoSourceToken>
@@ -327,6 +472,7 @@ func (a *Adapter) SetImagingSettings(ctx context.Context, addr string, creds cam
 
 // ContinuousMove starts continuous PTZ movement.
 func (a *Adapter) ContinuousMove(ctx context.Context, addr string, creds camera.DeviceCredentials, pan, tilt, zoom float64) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, fmt.Sprintf(
 		`<ContinuousMove xmlns="http://www.onvif.org/ver20/ptz/wsdl">
 			<ProfileToken>MainProfile</ProfileToken>
@@ -345,6 +491,7 @@ func (a *Adapter) ContinuousMove(ctx context.Context, addr string, creds camera.
 
 // StopPTZ stops PTZ movement.
 func (a *Adapter) StopPTZ(ctx context.Context, addr string, creds camera.DeviceCredentials) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<Stop xmlns="http://www.onvif.org/ver20/ptz/wsdl">
 		<ProfileToken>MainProfile</ProfileToken>
 		<PanTilt>true</PanTilt>
@@ -360,6 +507,7 @@ func (a *Adapter) StopPTZ(ctx context.Context, addr string, creds camera.DeviceC
 
 // ListPresets returns available PTZ presets.
 func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.DeviceCredentials) ([]camera.PTZPreset, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<GetPresets xmlns="http://www.onvif.org/ver20/ptz/wsdl">
 		<ProfileToken>MainProfile</ProfileToken>
 	</GetPresets>`)
@@ -369,12 +517,12 @@ func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.Dev
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := httpx.ReadAll(resp.Body)
+	data, err := readSOAPBody(resp)
 	if err != nil {
 		return nil, classifyError("ListPresets", err)
 	}
-	tokens := extractXMLAttributes(string(data), "Preset", "token")
-	names := extractXMLTags(string(data), "Name")
+	tokens := extractXMLAttributes(data, "Preset", "token")
+	names := extractXMLTags(data, "Name")
 
 	var presets []camera.PTZPreset
 	for i, token := range tokens {
@@ -389,6 +537,7 @@ func (a *Adapter) ListPresets(ctx context.Context, addr string, creds camera.Dev
 
 // GotoPreset moves the camera to a PTZ preset position.
 func (a *Adapter) GotoPreset(ctx context.Context, addr string, creds camera.DeviceCredentials, presetID string) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, fmt.Sprintf(
 		`<GotoPreset xmlns="http://www.onvif.org/ver20/ptz/wsdl">
 			<ProfileToken>MainProfile</ProfileToken>
@@ -404,6 +553,7 @@ func (a *Adapter) GotoPreset(ctx context.Context, addr string, creds camera.Devi
 
 // SystemTime retrieves the device system clock.
 func (a *Adapter) SystemTime(ctx context.Context, addr string, creds camera.DeviceCredentials) (time.Time, error) {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<GetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl"/>`)
 	resp, err := doSOAP(ctx, deviceServiceURL(addr), body)
 	if err != nil {
@@ -411,11 +561,10 @@ func (a *Adapter) SystemTime(ctx context.Context, addr string, creds camera.Devi
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	data, err := httpx.ReadAll(resp.Body)
+	s, err := readSOAPBody(resp)
 	if err != nil {
 		return time.Time{}, classifyError("SystemTime", err)
 	}
-	s := string(data)
 
 	var year, month, day, hour, minute, second int
 	_, _ = fmt.Sscanf(extractXMLTag(s, "Year"), "%d", &year)
@@ -430,6 +579,7 @@ func (a *Adapter) SystemTime(ctx context.Context, addr string, creds camera.Devi
 
 // SetSystemTime sets the device system clock.
 func (a *Adapter) SetSystemTime(ctx context.Context, addr string, creds camera.DeviceCredentials, t time.Time) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, fmt.Sprintf(
 		`<SetSystemDateAndTime xmlns="http://www.onvif.org/ver10/device/wsdl">
 			<DateTimeType>Manual</DateTimeType>
@@ -449,6 +599,7 @@ func (a *Adapter) SetSystemTime(ctx context.Context, addr string, creds camera.D
 
 // Reboot restarts the device.
 func (a *Adapter) Reboot(ctx context.Context, addr string, creds camera.DeviceCredentials) error {
+	addr = a.resolveAddr(ctx, addr, creds)
 	body := soapEnvelope(creds, `<SystemReboot xmlns="http://www.onvif.org/ver10/device/wsdl"/>`)
 	resp, err := doSOAP(ctx, deviceServiceURL(addr), body)
 	if err != nil {
@@ -514,11 +665,13 @@ func doSOAPWithCreds(ctx context.Context, url, body, username, password string) 
 		},
 	}
 
+	contentType := soapContentType(body)
+
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, url, strings.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+	req.Header.Set("Content-Type", contentType)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -534,7 +687,7 @@ func doSOAPWithCreds(ctx context.Context, url, body, username, password string) 
 			var req2 *http.Request
 			req2, err = http.NewRequestWithContext(reqCtx, http.MethodPost, url, strings.NewReader(body))
 			if err == nil {
-				req2.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+				req2.Header.Set("Content-Type", contentType)
 				req2.SetBasicAuth(username, password)
 				resp, err = client.Do(req2)
 			}
@@ -592,9 +745,29 @@ func doDigestAuth(ctx context.Context, client *http.Client, url, body, username,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/soap+xml; charset=utf-8")
+	req.Header.Set("Content-Type", soapContentType(body))
 	req.Header.Set("Authorization", authHeader)
 	return client.Do(req)
+}
+
+// soapBodyActionRe matches the first child element inside a SOAP envelope's
+// Body element so its namespace + local name can be assembled into a SOAP
+// action URI. The element-prefix on Body and the operation are accepted as
+// any namespace prefix to handle env:, SOAP-ENV:, s:, etc.
+var soapBodyActionRe = regexp.MustCompile(`(?s)<[a-zA-Z][\w-]*:?Body[^>]*>\s*<(\w+)\s+xmlns="([^"]+)"`)
+
+// soapContentType returns the Content-Type header value for a SOAP request,
+// including the action attribute when the action can be derived from the
+// envelope. Cameras like Vivotek WDS024 require Content-Type to carry the
+// action; well-behaved cameras ignore the extra attribute.
+func soapContentType(envelope string) string {
+	const base = "application/soap+xml; charset=utf-8"
+	m := soapBodyActionRe.FindStringSubmatch(envelope)
+	if len(m) != 3 {
+		return base
+	}
+	action := strings.TrimRight(m[2], "/") + "/" + m[1]
+	return base + `; action="` + action + `"`
 }
 
 func md5hex(s string) string {
