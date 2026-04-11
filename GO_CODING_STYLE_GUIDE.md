@@ -1,462 +1,342 @@
 # Go Coding Style Guide
 
-**Based on**: pion/webrtc patterns, Google Go Style Guide, Effective Go, Go Code Review Comments, and modern Go (1.22–1.26) idioms.
+Based on: Go Code Review Comments, Effective Go, the Google Go Style Guide, current Go 1.24-1.26 features, and production concerns around security, concurrency, and operability.
 
-**Go version target**: 1.26+
-
----
-
-## Table of Contents
-
-1. [Guiding Principles](#1-guiding-principles)
-2. [Project Structure](#2-project-structure)
-3. [Naming Conventions](#3-naming-conventions)
-4. [Error Handling](#4-error-handling)
-5. [Enum Patterns](#5-enum-patterns)
-6. [Constructor & Configuration Patterns](#6-constructor--configuration-patterns)
-7. [Interface Design](#7-interface-design)
-8. [Concurrency](#8-concurrency)
-9. [Modern Go Idioms (1.22–1.26)](#9-modern-go-idioms-122126)
-10. [Testing](#10-testing)
-11. [Documentation & Comments](#11-documentation--comments)
-12. [Code Organization Within Files](#12-code-organization-within-files)
-13. [Logging](#13-logging)
-14. [Build Tags & Platform Support](#14-build-tags--platform-support)
-15. [Linting](#15-linting)
-16. [Anti-Patterns](#16-anti-patterns)
+Go version target: 1.26+
 
 ---
 
-## 1. Guiding Principles
+## 1. Scope
 
-In order of priority:
+This document is normative for new Go code in this repository.
 
-1. **Clarity** — purpose and rationale are evident to readers
-2. **Simplicity** — accomplish goals in the simplest way
-3. **Concision** — high signal-to-noise ratio
-4. **Maintainability** — easy to modify over time
-5. **Consistency** — aligns with broader codebase conventions
+Use it as the default unless:
+
+- an existing package already follows a different local convention that should not be churned
+- a platform, protocol, or dependency requires a different pattern
+- a reviewer explicitly approves an exception
+
+When you break a rule on purpose, leave a short comment or note in review explaining why.
 
 ---
 
-## 2. Project Structure
+## 2. Non-Negotiables
 
-### Directory Layout (Clean Architecture / DDD)
+Every new package, service, or meaningful refactor must follow these rules:
 
+1. Run `gofmt` and `goimports`.
+2. Check every error or return it.
+3. Pass `context.Context` as the first parameter for request-scoped or cancelable work.
+4. Do not store `context.Context` in a struct.
+5. Do not use `panic` for normal error handling.
+6. Do not use `log.Fatal` outside `main()`, and do not use it in background goroutines.
+7. Do not start a goroutine unless you can explain how it terminates.
+8. Do not read unbounded network or request bodies.
+9. Do not log secrets, tokens, passwords, session cookies, or full raw PII payloads.
+10. Use parameterized SQL. Never build SQL by concatenating untrusted input.
+11. Run `go test`, `go vet`, and `govulncheck` in CI on every PR. Run `go test -race` where the target platform and toolchain support it.
+
+---
+
+## 3. Project Structure
+
+Prefer a package layout that reflects domain boundaries and runtime boundaries:
+
+```text
+cmd/<service>/main.go
+internal/domain/<domain>/
+internal/service/<domain>/
+internal/adapter/<system>/
+internal/transport/http/
+internal/transport/grpc/
+internal/transport/ws/
+pkg/
+api/proto/<domain>/v1/
+migrations/
+deploy/
 ```
-cmd/<service>/main.go              -- Service entry points (thin)
-internal/domain/<domain>/          -- Domain models, enums, repository interfaces (pure Go, no deps)
-internal/service/<domain>/         -- Business logic, use-case orchestration
-internal/adapter/<system>/         -- External system implementations (postgres, redis, nats, etc.)
-internal/transport/http/           -- HTTP handlers + middleware
-internal/transport/grpc/           -- gRPC server implementations
-internal/transport/ws/             -- WebSocket handlers
-pkg/                               -- Shared utilities (errors, observability, pagination, security)
-api/proto/<domain>/v1/             -- Protobuf definitions
-migrations/                        -- Database migrations
-deploy/                            -- Docker, Helm, K8s manifests
-```
 
-### Package Design Rules
+Rules:
 
-- A package provides a **single, coherent** piece of functionality
-- Use `internal/` to prevent external imports of implementation details
-- Keep `package main` thin — move logic to importable packages
-- Keep import paths shallow — favor flat hierarchies (1–2 levels)
-- **Never** create generic packages: `util`, `helper`, `common`, `base`, `misc`
-- Create a directory only when you need a new package, not for tidiness
+- Keep `main` thin. Move real logic into importable packages.
+- Use `internal/` for implementation details that should not be imported externally.
+- Create a package only when it provides one coherent responsibility.
+- Avoid dumping-ground package names such as `util`, `helper`, `common`, `base`, and `misc`.
+- Prefer shallow package paths over deep nesting.
 
-### Tool Directives (Go 1.24+)
-
-Declare tool dependencies in `go.mod` instead of the old `tools.go` blank-import hack:
+Tooling dependencies belong in `go.mod` using the `tool` directive:
 
 ```go
-// go.mod
 tool (
     golang.org/x/tools/cmd/stringer
-    github.com/sqlc-dev/sqlc
-    google.golang.org/protobuf/cmd/protoc-gen-go
+    golang.org/x/vuln/cmd/govulncheck
+    honnef.co/go/tools/cmd/staticcheck
 )
 ```
 
 ---
 
-## 3. Naming Conventions
+## 4. Naming
 
 ### Packages
 
-- Lowercase only, single words preferred: `http`, `json`, `alarm`
-- No underscores, no mixedCaps
-- Package name becomes part of the qualified identifier — **do not repeat it**:
+- Use lowercase package names.
+- Prefer short, specific names: `alarm`, `camera`, `http`, `rtcerr`.
+- Do not use underscores or mixed caps.
+- Do not repeat the package name in exported identifiers.
 
 ```go
 // Good
-alarm.New()        // not alarm.NewAlarm()
-camera.Config{}    // not camera.CameraConfig{}
+alarm.New()
+camera.Config{}
 
 // Bad
-chubby.ChubbyFile  // redundant prefix
+alarm.NewAlarm()
+camera.CameraConfig{}
 ```
 
 ### Types
 
-- Exported: `PeerConnection`, `DataChannel`, `ICETransport`
-- Unexported: `trackBinding`, `peekedPacket`, `trackStreams`
+- Exported types: `PeerConnection`, `InspectionService`, `ICETransport`
+- Unexported types: `trackBinding`, `packetBuffer`, `peerState`
 
 ### Interfaces
 
-- Single-method interfaces use `-er` suffix: `Reader`, `Writer`, `Closer`
-- Domain interfaces use descriptive names: `TrackLocal`, `TrackRemote`, `TrackLocalWriter`
-- **Define interfaces in the consuming package**, not the implementing package
-- Do not define interfaces before you have a realistic usage example
+- Define interfaces where they are consumed, not where they are implemented.
+- Keep interfaces small.
+- Do not create interfaces before there is an actual call site that needs one. A test that wants to mock the type is not, on its own, a call site.
+- Use `-er` names only when the interface really models one method.
 
-### Functions & Methods
+### Methods and Functions
 
 - Constructors: `New()` or `NewXxx()`
-- Setters: `SetCodecPreferences()`, `setReceiver()`
-- Getters: **No `Get` prefix** — use `Name()` not `GetName()`, `Transport()` not `GetTransport()`
-- Use `Compute` or `Fetch` to signal an expensive operation
+- Getters: no `Get` prefix
+- Use verbs for expensive or side-effecting operations: `Fetch`, `Compute`, `Parse`, `Start`
 
-### Method Receivers
+### Receivers and Variables
 
-- One or two letter abbreviation: `c` for `Client`, `pc` for `PeerConnection`
-- Be consistent across all methods of a type
-- **Never** use `this`, `self`, or `me`
+- Use short, stable receiver names: `s`, `r`, `pc`, `db`
+- Never use `this`, `self`, or `me`
+- Variable names should match scope size
 
-### Variables
+### Pointer vs Value Receivers
 
-- Name length proportional to scope:
-  - Short-lived: `c`, `i`, `r`, `buf`, `mu`
-  - Broader scope: `userCount`, `requestTimeout`
-- Do not encode type info: `users` not `userSlice`
+Pick one receiver style per type and stay consistent. Mixing pointer and value receivers on the same type is confusing and interacts badly with interface satisfaction.
 
-### Constants
+Use **pointer receivers** when:
 
-- `MixedCaps` — **never** `SCREAMING_SNAKE_CASE`:
+- The method mutates the receiver.
+- The struct is large enough that copying it is wasteful.
+- The type contains a `sync.Mutex`, `sync.WaitGroup`, or any other value that must not be copied.
+- You expect most other methods on the type to be pointer receivers (consistency wins).
 
-```go
-// Good
-const MaxPacketSize = 512
-const maxRetries = 3
+Use **value receivers** for small, immutable, value-semantics types such as `time.Time`, small IDs, or simple wrappers.
 
-// Bad
-const MAX_PACKET_SIZE = 512
-```
+When in doubt, use a pointer receiver.
 
-### Initialisms / Acronyms
+### Constants and Initialisms
 
-All letters share the same case:
+- Use `MixedCaps`, not `SCREAMING_SNAKE_CASE`
+- Keep initialisms consistently cased: `URL`, `HTTP`, `ID`, `JSON`, `ICE`
 
-```go
-// Correct
-ServeHTTP, appID, xmlHTTPRequest, URLPony, XMLAPI
+### Errors
 
-// Wrong
-ServeHttp, appId, XmlApi, Url
-```
-
-### Error Variables
-
-- Exported sentinel errors: `Err` prefix — `ErrNotFound`, `ErrTimeout`
-- Unexported sentinel errors: `err` prefix — `errSCTPNotEstablished`, `errDetachNotEnabled`
-- Error types: `Error` suffix — `PathError`, `ValidationError`, `TypeError`
-- Error strings: **not capitalized**, **no trailing punctuation**:
-
-```go
-fmt.Errorf("reading config: %w", err)   // good
-fmt.Errorf("Reading config.")            // bad
-```
+- Sentinel errors: `ErrNotFound`, `ErrTimeout`
+- Private sentinel errors: `errClosed`, `errShortWrite`
+- Error types: `ValidationError`, `PathError`
+- Error strings: lowercase, no trailing punctuation
 
 ---
 
-## 4. Error Handling
+## 5. Error Handling
 
-### Core Rules
+### Required Rules
 
-1. **Never discard errors** — `result, _ := doSomething()` is almost always wrong
-2. **Handle or return** — never both log and return the same error
-3. **Indent error handling**, keep the happy path unindented:
+1. Never ignore an error unless there is a documented reason.
+2. Either handle an error or return it. Do not log it and return it from the same layer.
+3. Wrap errors with context using `%w`.
+4. Prefer early returns; keep the happy path unindented.
 
 ```go
-// Good
-result, err := doSomething()
+cfg, err := loadConfig(path)
 if err != nil {
-    return fmt.Errorf("doing something: %w", err)
-}
-// use result
-
-// Bad
-if err == nil {
-    // happy path
-} else {
-    return err
+    return fmt.Errorf("load config %q: %w", path, err)
 }
 ```
 
-### Error Wrapping
+### Sentinels vs Typed Errors
+
+Use sentinel errors when callers only need to match a condition:
 
 ```go
-// Wrap with context using %w
-return fmt.Errorf("reading config file: %w", err)
-
-// Check sentinel errors
-if errors.Is(err, ErrNotFound) { ... }
-
-// Extract typed errors (Go <1.26)
-var valErr *ValidationError
-if errors.As(err, &valErr) { ... }
-
-// Extract typed errors (Go 1.26+) — prefer this
-if valErr, ok := errors.AsType[*ValidationError](err); ok { ... }
-```
-
-### Sentinel vs Typed Errors
-
-```go
-// Sentinel — for well-known conditions callers match against
 var ErrNotFound = errors.New("not found")
+```
 
-// Typed — when callers need structured data
+Use typed errors when callers need structured information:
+
+```go
 type ValidationError struct {
     Field   string
     Message string
+    Err     error
 }
+
 func (e *ValidationError) Error() string {
-    return fmt.Sprintf("validation failed on %s: %s", e.Field, e.Message)
+    if e.Err == nil {
+        return fmt.Sprintf("validation failed on %s: %s", e.Field, e.Message)
+    }
+    return fmt.Sprintf("validation failed on %s: %s: %v", e.Field, e.Message, e.Err)
 }
+
 func (e *ValidationError) Unwrap() error { return e.Err }
 ```
 
-### Domain Error Wrappers (pion pattern)
+### Matching
 
 ```go
-// pkg/rtcerr/errors.go
-type TypeError struct {
-    Err error
-}
-func (e *TypeError) Error() string   { return fmt.Sprintf("TypeError: %v", e.Err) }
-func (e *TypeError) Unwrap() error   { return e.Err }
-
-// Usage
-return &rtcerr.TypeError{Err: ErrStringSizeLimit}
-```
-
-### Do Not Panic
-
-- Never `panic` for normal error handling
-- Never `log.Fatal` in library code
-- Reserve `panic` for truly unrecoverable programmer errors (e.g., invalid regex in `init()`)
-
----
-
-## 5. Enum Patterns
-
-### Standard Enum (pion pattern)
-
-```go
-// Type definition with int backing
-type BundlePolicy int
-
-// Constants using iota — zero value is always Unknown
-const (
-    BundlePolicyUnknown BundlePolicy = iota
-    BundlePolicyBalanced
-    BundlePolicyMaxCompat
-    BundlePolicyMaxBundle
-)
-
-// String constants for conversion (avoids magic strings, satisfies linters)
-const (
-    bundlePolicyBalancedStr  = "balanced"
-    bundlePolicyMaxCompatStr = "max-compat"
-    bundlePolicyMaxBundleStr = "max-bundle"
-)
-
-// Stringer
-func (t BundlePolicy) String() string {
-    switch t {
-    case BundlePolicyBalanced:
-        return bundlePolicyBalancedStr
-    case BundlePolicyMaxCompat:
-        return bundlePolicyMaxCompatStr
-    case BundlePolicyMaxBundle:
-        return bundlePolicyMaxBundleStr
-    default:
-        return ErrUnknownType.Error()
-    }
-}
-
-// Parser
-func newBundlePolicy(raw string) BundlePolicy {
-    switch raw {
-    case bundlePolicyBalancedStr:
-        return BundlePolicyBalanced
+if errors.Is(err, ErrNotFound) {
     // ...
-    default:
-        return BundlePolicyUnknown
-    }
 }
 
-// JSON marshaling
-func (t BundlePolicy) MarshalJSON() ([]byte, error) {
-    return json.Marshal(t.String())
-}
-
-func (t *BundlePolicy) UnmarshalJSON(b []byte) error {
-    var val string
-    if err := json.Unmarshal(b, &val); err != nil {
-        return err
-    }
-    *t = newBundlePolicy(val)
-    return nil
-}
-```
-
-### String Enum Alternative (project convention)
-
-For domain enums with string backing:
-
-```go
-type InspectionStatus string
-
-const (
-    InspectionStatusPending    InspectionStatus = "pending"
-    InspectionStatusProcessing InspectionStatus = "processing"
-    InspectionStatusCompleted  InspectionStatus = "completed"
-)
-```
-
-### Cross-Layer Conversion
-
-```go
-func newICETransportStateFromICE(i ice.ConnectionState) ICETransportState {
-    switch i {
-    case ice.ConnectionStateNew:
-        return ICETransportStateNew
-    default:
-        return ICETransportStateUnknown
-    }
-}
-
-func (c ICETransportState) toICE() ice.ConnectionState {
-    switch c {
-    case ICETransportStateNew:
-        return ice.ConnectionStateNew
+var valErr *ValidationError
+if errors.As(err, &valErr) {
     // ...
-    }
+}
+```
+
+### Panic Policy
+
+- Do not `panic` for normal control flow.
+- Library code must not call `log.Fatal`.
+- Panics are acceptable only for true programmer errors or impossible initialization states.
+
+### Common Mistakes
+
+**Ignoring an error:**
+
+```go
+// Bad — silent failure
+result, _ := loadConfig(path)
+
+// Good
+result, err := loadConfig(path)
+if err != nil {
+    return fmt.Errorf("load config %q: %w", path, err)
+}
+```
+
+**Logging and returning the same error:**
+
+```go
+// Bad — caller will log it again at the next layer
+if err != nil {
+    logger.Error("load config", "err", err)
+    return err
+}
+
+// Good — wrap with context, log once near the top of the call stack
+if err != nil {
+    return fmt.Errorf("load config: %w", err)
+}
+```
+
+**Wrapping with `%v` instead of `%w`:**
+
+```go
+// Bad — errors.Is / errors.As cannot see through %v
+return fmt.Errorf("load config: %v", err)
+
+// Good — preserves the chain
+return fmt.Errorf("load config: %w", err)
+```
+
+**Comparing wrapped errors with `==`:**
+
+```go
+// Bad — fails the moment anyone wraps the error
+if err == sql.ErrNoRows {
+    // ...
+}
+
+// Good — walks the wrap chain
+if errors.Is(err, sql.ErrNoRows) {
+    // ...
 }
 ```
 
 ---
 
-## 6. Constructor & Configuration Patterns
+## 6. Constructors and Configuration
 
-### Simple Constructor
+Prefer explicit constructors with validation:
 
 ```go
 func NewCertificate(key crypto.PrivateKey, tpl x509.Certificate) (*Certificate, error) {
     if len(tpl.Subject.CommonName) > 65535 {
-        return nil, &rtcerr.TypeError{Err: ErrStringSizeLimit}
+        return nil, fmt.Errorf("common name too long: %w", ErrStringSizeLimit)
     }
+
     return &Certificate{
         privateKey: key,
         x509Cert:   tpl,
-        statsID:    fmt.Sprintf("certificate-%d", time.Now().UnixNano()),
     }, nil
 }
 ```
 
-### Functional Options Pattern
+Use struct config when the object has stable, named inputs:
 
 ```go
-type API struct {
-    mediaEngine   *MediaEngine
-    settingEngine *SettingEngine
-    interceptor   interceptor.Interceptor
-}
-
-func NewAPI(options ...func(*API)) *API {
-    api := &API{
-        interceptor:   &interceptor.NoOp{},
-        settingEngine: &SettingEngine{},
-    }
-    for _, o := range options {
-        o(api)
-    }
-    if api.settingEngine.LoggerFactory == nil {
-        api.settingEngine.LoggerFactory = logging.NewDefaultLoggerFactory()
-    }
-    return api
-}
-
-// Option functions
-func WithMediaEngine(m *MediaEngine) func(*API) {
-    return func(a *API) { a.mediaEngine = m }
-}
-
-func WithSettingEngine(s SettingEngine) func(*API) {
-    return func(a *API) { a.settingEngine = &s }
-}
-
-// Usage
-api := NewAPI(
-    WithSettingEngine(s),
-    WithMediaEngine(mediaEngine),
-)
-```
-
-### Struct-Based Configuration
-
-```go
-type Configuration struct {
-    ICEServers           []ICEServer        `json:"iceServers,omitempty"`
-    ICETransportPolicy   ICETransportPolicy `json:"iceTransportPolicy,omitempty"`
-    BundlePolicy         BundlePolicy       `json:"bundlePolicy,omitempty"`
-    Certificates         []Certificate      `json:"certificates,omitempty"`
-    ICECandidatePoolSize uint8              `json:"iceCandidatePoolSize,omitempty"`
+type Config struct {
+    Addr        string
+    ReadTimeout time.Duration
+    TLS         *tls.Config
 }
 ```
 
-### Optional Fields with Pointers
+Use functional options when:
 
-Use `*type` to distinguish "not set" from "set to zero":
+- there are many optional fields
+- defaults matter
+- you want call sites to be readable without zero-value ambiguity
+
+Use pointers in config structs only when you must distinguish "unset" from "set to zero".
 
 ```go
 type DataChannelInit struct {
-    Ordered           *bool   `json:"ordered,omitempty"`
-    MaxPacketLifeTime *uint16 `json:"maxPacketLifeTime,omitempty"`
-    MaxRetransmits    *uint16 `json:"maxRetransmits,omitempty"`
-    Protocol          *string `json:"protocol,omitempty"`
-    Negotiated        *bool   `json:"negotiated,omitempty"`
+    Ordered        *bool   `json:"ordered,omitempty"`
+    Protocol       *string `json:"protocol,omitempty"`
+    Negotiated     *bool   `json:"negotiated,omitempty"`
+    MaxRetransmits *uint16 `json:"maxRetransmits,omitempty"`
 }
 ```
 
-### JSON Tags (Go 1.24+)
-
-Use `omitzero` for struct-typed fields instead of `omitempty`:
+For `encoding/json` v1, use `omitzero` for struct-typed fields when zero-value omission is intended:
 
 ```go
 type Event struct {
     ID        string    `json:"id"`
-    CreatedAt time.Time `json:"created_at,omitzero"`
+    CreatedAt time.Time `json:"createdAt,omitzero"`
     Metadata  Metadata  `json:"metadata,omitzero"`
 }
 ```
 
+JSON guidance:
+
+- Use `encoding/json` v1 by default when stability matters.
+- Be explicit about validation because v1 is permissive around some inputs.
+- `encoding/json/v2` is available in Go 1.26 behind the `GOEXPERIMENT=jsonv2` flag. Evaluate it only when you intentionally want its stricter semantics and accept its experimental status.
+
 ---
 
-## 7. Interface Design
+## 7. Interfaces and Dependency Boundaries
 
-### Key Rules
+Rules:
 
-- Define interfaces **where they are consumed**, not where they are implemented
-- Keep interfaces small — prefer single-method interfaces
-- Accept interfaces, return concrete types
-
-### Repository Interface Pattern
+1. Accept interfaces, return concrete types, unless there is a strong reason not to.
+2. Define repository or adapter contracts near the domain or service that consumes them.
+3. Do not return interfaces just to hide an implementation type.
 
 ```go
-// internal/domain/camera/repository.go — defines the contract
 type Repository interface {
     Get(ctx context.Context, id uuid.UUID) (*Camera, error)
     List(ctx context.Context, filter Filter) ([]*Camera, error)
@@ -464,25 +344,18 @@ type Repository interface {
     Update(ctx context.Context, cam *Camera) error
     Delete(ctx context.Context, id uuid.UUID) error
 }
-
-// internal/adapter/postgres/camera.go — implements it
-type CameraRepo struct {
-    db *sql.DB
-}
-func (r *CameraRepo) Get(ctx context.Context, id uuid.UUID) (*Camera, error) { ... }
 ```
 
-### Service Injection
+Prefer concrete dependency injection at the service edge:
 
 ```go
 type InspectionService struct {
     repo   inspection.Repository
-    nats   *nats.Conn
-    logger logging.LeveledLogger
+    logger *slog.Logger
 }
 
-func NewInspectionService(repo inspection.Repository, nc *nats.Conn, log logging.LeveledLogger) *InspectionService {
-    return &InspectionService{repo: repo, nats: nc, logger: log}
+func NewInspectionService(repo inspection.Repository, logger *slog.Logger) *InspectionService {
+    return &InspectionService{repo: repo, logger: logger}
 }
 ```
 
@@ -490,755 +363,671 @@ func NewInspectionService(repo inspection.Repository, nc *nats.Conn, log logging
 
 ## 8. Concurrency
 
-### Mutex Patterns (pion convention)
+### General Rules
+
+1. Prefer synchronous functions. Let callers add concurrency.
+2. Every goroutine must have a termination path.
+3. Protect shared mutable state with a mutex, channel ownership, or typed atomics.
+4. Do not mix atomics and mutexes for the same field unless the synchronization design is explicit and documented.
+5. Do not capture mutable loop state accidentally, even though Go 1.22 fixed the most common range-variable bug. Be deliberate.
+
+### Mutexes and Atomics
 
 ```go
 type PeerConnection struct {
-    mu       sync.RWMutex
-    isClosed *atomic.Bool
-    state    atomic.Value // stores PeerConnectionState
+    mu     sync.RWMutex
+    closed atomic.Bool
 }
 
-// Read lock for getters
+func (pc *PeerConnection) IsClosed() bool {
+    return pc.closed.Load()
+}
+
 func (pc *PeerConnection) ConnectionState() PeerConnectionState {
     pc.mu.RLock()
     defer pc.mu.RUnlock()
     return pc.connectionState
 }
-
-// Write lock for mutations
-func (pc *PeerConnection) setConnectionState(state PeerConnectionState) {
-    pc.mu.Lock()
-    defer pc.mu.Unlock()
-    pc.connectionState = state
-}
 ```
 
-### Atomic Types
+Prefer typed atomics over the old untyped `sync/atomic` helpers.
 
-Use typed atomics (Go 1.19+) instead of raw `atomic.AddInt32`:
+### WaitGroups
 
-```go
-var isClosed atomic.Bool
-isClosed.Store(true)
-if isClosed.Load() { return }
-
-var state atomic.Value
-state.Store(StateConnected)
-current := state.Load().(ConnectionState)
-```
-
-### WaitGroup.Go (Go 1.25+)
+Prefer `WaitGroup.Go` in Go 1.25+:
 
 ```go
-// Old pattern
 var wg sync.WaitGroup
-wg.Add(1)
-go func() {
-    defer wg.Done()
-    process(item)
-}()
-wg.Wait()
-
-// Modern (Go 1.25+)
-var wg sync.WaitGroup
-wg.Go(func() { process(item) })
+wg.Go(func() { work() })
 wg.Wait()
 ```
 
-### Context Rules
+Do not let functions passed to `wg.Go` panic.
 
-- Accept `context.Context` as the **first parameter**
-- Never store Context in a struct
-- Use `context.Background()` only at top-level / non-request scope
+### `errgroup`
 
-```go
-func (s *Service) Process(ctx context.Context, id string) error { ... }
-```
-
-### Goroutine Lifecycle
-
-- Always ensure goroutines can terminate
-- Use `ctx.Done()` or channel close for signaling
-- Prefer synchronous functions — let callers add concurrency
-
-```go
-func process(ctx context.Context, ch <-chan Item) {
-    for {
-        select {
-        case item, ok := <-ch:
-            if !ok {
-                return
-            }
-            handle(item)
-        case <-ctx.Done():
-            return
-        }
-    }
-}
-```
-
-### Use `errgroup` for Parallel Work
+Prefer `errgroup.WithContext` when sibling tasks should fail together.
 
 ```go
 g, ctx := errgroup.WithContext(ctx)
+g.SetLimit(8)
+
 for _, item := range items {
     g.Go(func() error {
         return process(ctx, item)
     })
+}
+
+if err := g.Wait(); err != nil {
+    return err
+}
+```
+
+Use `SetLimit` when fan-out comes from external input or unbounded collections.
+
+### Context
+
+Rules:
+
+- `context.Context` is the first parameter.
+- Do not store context in structs.
+- Use `context.Background()` only at process roots or tests.
+- Use cancellation and deadlines for I/O and long-running work.
+- Use `context.WithCancelCause` when downstream code benefits from knowing why cancellation happened.
+
+### Common Mistakes
+
+**Goroutine with no termination path:**
+
+```go
+// Bad — leaks for the life of the process, ignores shutdown
+go func() {
+    for {
+        tick()
+        time.Sleep(time.Second)
+    }
+}()
+
+// Good — honors context cancellation
+go func() {
+    t := time.NewTicker(time.Second)
+    defer t.Stop()
+    for {
+        select {
+        case <-ctx.Done():
+            return
+        case <-t.C:
+            tick()
+        }
+    }
+}()
+```
+
+**Unbounded fan-out over external input:**
+
+```go
+// Bad — one request can spawn N goroutines for any N the client sends
+for _, item := range items {
+    go process(item)
+}
+
+// Good — bounded concurrency, shared cancellation, error propagation
+g, ctx := errgroup.WithContext(ctx)
+g.SetLimit(32)
+for _, item := range items {
+    g.Go(func() error { return process(ctx, item) })
 }
 if err := g.Wait(); err != nil {
     return err
 }
 ```
 
-### Graceful Shutdown (Service Entrypoints)
-
-Every `cmd/<service>/main.go` **must** terminate cleanly on `SIGINT` / `SIGTERM`. A process that exits without draining connections, flushing buffers, or closing stores leaks resources and risks data loss.
-
-#### Required Pattern
+**Storing context in a struct:**
 
 ```go
-func main() {
-    ctx, cancel := context.WithCancel(context.Background())
-    defer cancel()
-
-    // --- Initialize resources with defer cleanup ---
-    db, _ := sql.Open(...)
-    defer db.Close()
-
-    nc, _ := nats.Connect(...)
-    defer nc.Close()
-
-    // --- Start servers in goroutines ---
-    mux := http.NewServeMux()
-    mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-        w.WriteHeader(http.StatusOK)
-        w.Write([]byte("ok"))
-    })
-    mux.Handle("/metrics", promhttp.Handler())
-
-    httpAddr := getEnv("VMS_HTTP_ADDR", ":8080")
-    srv := &http.Server{Addr: httpAddr, Handler: mux}
-
-    go func() {
-        log.Infof("service listening on %s", httpAddr)
-        if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-            log.WithError(err).Fatal("server failed")
-        }
-    }()
-
-    // For gRPC servers:
-    // go func() { grpcSrv.Serve(lis) }()
-
-    // --- Block until signal ---
-    done := make(chan os.Signal, 1)
-    signal.Notify(done, os.Interrupt, syscall.SIGTERM)
-    <-done
-
-    // --- Graceful shutdown ---
-    log.Info("shutting down...")
-    cancel() // propagate cancellation to all goroutines
-
-    shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 30*time.Second)
-    defer shutdownCancel()
-
-    // grpcSrv.GracefulStop() // drain in-flight RPCs
-    srv.Shutdown(shutdownCtx) // drain in-flight HTTP requests
-
-    log.Info("service stopped")
-}
-```
-
-#### Rules
-
-1. **Always use `signal.Notify`** with both `os.Interrupt` (SIGINT / Ctrl-C) and `syscall.SIGTERM` (container orchestrator stop)
-2. **Never call bare `http.ListenAndServe()`** in a goroutine — always create an `*http.Server` and call `srv.Shutdown(ctx)` on exit
-3. **Combine health + metrics** into a single `http.Server` unless ports must differ
-4. **Close every resource you open** — use `defer` for DB, NATS, Redis, S3 clients immediately after creation
-5. **Use `context.WithCancel`** at the top of `main()` and pass `ctx` to long-running goroutines so `cancel()` stops them all
-6. **Set a shutdown timeout** (30 s recommended) — prevents indefinite hangs on stuck connections
-7. **For gRPC servers** call `grpcSrv.GracefulStop()` before HTTP shutdown — it drains in-flight RPCs
-8. **For component services** (recording, analytics, relay) that hold state, call their `Stop()` / `Shutdown()` method with a timeout via `defer`
-
-#### Anti-Patterns
-
-```go
-// BAD: bare ListenAndServe — no way to shut down
-go http.ListenAndServe(":9100", mux)
-
-// BAD: unused shutdown context
-ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-defer cancel()
-_ = ctx  // never passed to Shutdown!
-
-// BAD: log.Fatal in library code (exits without cleanup)
-log.Fatal(http.ListenAndServe(":8080", mux))
-
-// BAD: no signal handling at all (SIGTERM kills immediately)
-select {} // blocks forever
-```
-
----
-
-## 9. Modern Go Idioms (1.22–1.26)
-
-### Range Over Integers (Go 1.22+)
-
-```go
-// Old
-for i := 0; i < n; i++ { ... }
-
-// Modern
-for i := range n { ... }
-
-// When index not needed
-for range n { doWork() }
-```
-
-### No More Loop Variable Copy (Go 1.22+)
-
-```go
-// Old — required rebinding
-for _, v := range items {
-    v := v  // REMOVE THIS
-    go func() { use(v) }()
+// Bad — couples the struct to one request's lifetime
+type Service struct {
+    ctx context.Context
+    db  *sql.DB
 }
 
-// Modern — each iteration has its own variable
-for _, v := range items {
-    go func() { use(v) }()
-}
-```
-
-### Range Over Functions / Iterators (Go 1.23+)
-
-```go
-// Define iterator
-func Backward[E any](s []E) iter.Seq2[int, E] {
-    return func(yield func(int, E) bool) {
-        for i := len(s) - 1; i >= 0; i-- {
-            if !yield(i, s[i]) { return }
-        }
-    }
+// Good — context is a per-call parameter
+type Service struct {
+    db *sql.DB
 }
 
-// Use in for-range
-for i, v := range Backward(mySlice) { ... }
-```
-
-### Standard Library Iterators (Go 1.23+)
-
-```go
-// slices
-for i, v := range slices.All(s) { ... }
-for i, v := range slices.Backward(s) { ... }
-collected := slices.Collect(iterator)
-slices.AppendSeq(s, iterator)
-
-// maps
-for k, v := range maps.All(m) { ... }
-keys := slices.Collect(maps.Keys(m))
-sortedKeys := slices.Sorted(maps.Keys(m))
-
-// strings — iterator-based splitting (avoids allocation)
-for line := range strings.Lines(text) { ... }
-for part := range strings.SplitSeq(s, ",") { ... }
-```
-
-### Use `slices` and `maps` Over Manual Loops
-
-```go
-// Old
-found := false
-for _, v := range items {
-    if v == target { found = true; break }
-}
-
-// Modern
-found := slices.Contains(items, target)
-
-// Old
-sort.Slice(items, func(i, j int) bool { return items[i] < items[j] })
-
-// Modern
-slices.Sort(items)
-
-// Old
-dst := make(map[K]V, len(src))
-for k, v := range src { dst[k] = v }
-
-// Modern
-dst := maps.Clone(src)
-maps.Copy(dst, src)
-```
-
-### Use `min` / `max` Builtins (Go 1.21+)
-
-```go
-// Old
-if a < b { result = a } else { result = b }
-
-// Modern
-result := min(a, b)
-result := max(a, b, c)  // variadic
-```
-
-### Use `cmp.Or` for Defaults (Go 1.22+)
-
-```go
-// Old
-port := cfg.Port
-if port == 0 { port = 8080 }
-
-// Modern
-port := cmp.Or(cfg.Port, 8080)
-name := cmp.Or(cfg.Name, env.Name, "default")
-```
-
-### Use `strings.Cut` Over Index+Slice (Go 1.18+)
-
-```go
-// Old
-i := strings.Index(s, "=")
-if i >= 0 { key, val = s[:i], s[i+1:] }
-
-// Modern
-key, val, ok := strings.Cut(s, "=")
-```
-
-### Enhanced HTTP Routing (Go 1.22+)
-
-```go
-mux := http.NewServeMux()
-mux.HandleFunc("GET /api/v1/items/{id}", handleGetItem)
-mux.HandleFunc("POST /api/v1/items", handleCreateItem)
-mux.HandleFunc("DELETE /api/v1/items/{id}", handleDeleteItem)
-mux.HandleFunc("/files/{path...}", handleFiles)  // multi-segment wildcard
-
-func handleGetItem(w http.ResponseWriter, r *http.Request) {
-    id := r.PathValue("id")
+func (s *Service) Get(ctx context.Context, id uuid.UUID) (*Thing, error) {
     // ...
 }
 ```
 
-### `reflect.TypeFor[T]()` (Go 1.22+)
+**Discarding the cancel function from `WithCancel` / `WithTimeout`:**
 
 ```go
-// Old
-reflect.TypeOf((*MyInterface)(nil)).Elem()
+// Bad — leaks the context's resources until the parent is cancelled
+ctx, _ := context.WithTimeout(parent, 5*time.Second)
 
-// Modern
-reflect.TypeFor[MyInterface]()
-```
-
-### `new()` with Initial Value (Go 1.26+)
-
-```go
-// Old
-func ptr[T any](v T) *T { return &v }
-x := ptr(42)
-
-// Modern
-x := new(42)          // *int pointing to 42
-s := new("hello")     // *string
-```
-
-### `errors.AsType` (Go 1.26+)
-
-```go
-// Old
-var myErr *MyError
-if errors.As(err, &myErr) { use(myErr) }
-
-// Modern
-if myErr, ok := errors.AsType[*MyError](err); ok { use(myErr) }
-```
-
-### `sync.WaitGroup.Go` (Go 1.25+)
-
-```go
-// Old
-wg.Add(1)
-go func() { defer wg.Done(); work() }()
-
-// Modern
-wg.Go(func() { work() })
-```
-
-### Testing: `b.Loop()` (Go 1.24+)
-
-```go
-// Old — setup runs N times
-func BenchmarkFoo(b *testing.B) {
-    for i := 0; i < b.N; i++ {
-        foo()
-    }
-}
-
-// Modern — setup runs once
-func BenchmarkFoo(b *testing.B) {
-    for b.Loop() {
-        foo()
-    }
-}
-```
-
-### Testing: `t.Context()` (Go 1.24+)
-
-```go
-// Old
-ctx, cancel := context.WithCancel(context.Background())
+// Good — always call cancel
+ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 defer cancel()
-
-// Modern
-ctx := t.Context()  // auto-canceled when test ends
 ```
 
-### Testing: `synctest` (Go 1.25+)
+---
+
+## 9. Service Lifecycle and Graceful Shutdown
+
+Every `cmd/<service>/main.go` must support clean shutdown on `SIGINT` and `SIGTERM`.
+
+### Required Pattern
 
 ```go
-import "testing/synctest"
+func main() {
+    logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
 
-func TestConcurrent(t *testing.T) {
-    synctest.Test(t, func(t *testing.T) {
-        go func() {
-            time.Sleep(time.Hour)  // instant in virtual time
-        }()
-        synctest.Wait()  // waits for all goroutines to block
+    ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+    defer stop()
+
+    db, err := sql.Open("postgres", dsn)
+    if err != nil {
+        logger.Error("open db", "err", err)
+        os.Exit(1)
+    }
+    defer db.Close()
+
+    mux := http.NewServeMux()
+    mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+        w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+        w.WriteHeader(http.StatusOK)
+        _, _ = w.Write([]byte("ok"))
     })
+
+    cop := http.NewCrossOriginProtection()
+    if err := cop.AddTrustedOrigin("https://console.example.com"); err != nil {
+        logger.Error("configure trusted origin", "err", err)
+        os.Exit(1)
+    }
+
+    srv := &http.Server{
+        Addr:              ":8080",
+        Handler:           cop.Handler(mux),
+        ReadHeaderTimeout: 5 * time.Second,
+        WriteTimeout:      30 * time.Second,
+        IdleTimeout:       60 * time.Second,
+        MaxHeaderBytes:    1 << 20,
+    }
+
+    serverErr := make(chan error, 1)
+    go func() {
+        if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+            serverErr <- err
+        }
+        close(serverErr)
+    }()
+
+    select {
+    case <-ctx.Done():
+    case err := <-serverErr:
+        if err != nil {
+            logger.Error("server failed", "err", err)
+        }
+    }
+
+    shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+    defer cancel()
+
+    if err := srv.Shutdown(shutdownCtx); err != nil {
+        logger.Error("http shutdown failed", "err", err)
+    }
+}
+```
+
+### Required Rules
+
+1. Prefer `signal.NotifyContext` over manual signal channels.
+2. Never use bare `http.ListenAndServe` when the service must shut down cleanly.
+3. Set `ReadHeaderTimeout`, `WriteTimeout`, `IdleTimeout`, and `MaxHeaderBytes` on internet-facing HTTP servers.
+4. Limit request bodies with `http.MaxBytesReader` before reading or decoding.
+5. Use `http.NewCrossOriginProtection()` for browser-facing state-changing endpoints unless equivalent CSRF protection already exists.
+6. Return background server errors to `main()` and shut down explicitly.
+7. Close every opened resource. Pair acquisition with `defer Close()` on the very next line — `defer` is cheap since Go 1.14, and colocating acquisition with cleanup is the most reliable way to keep the pair in sync as code evolves.
+8. Set a bounded shutdown timeout.
+9. Call `grpcSrv.GracefulStop()` for gRPC before process exit.
+
+### Anti-Patterns
+
+```go
+// Bad: no shutdown path
+go http.ListenAndServe(":9100", mux)
+
+// Bad: background goroutine exits the process immediately
+go func() {
+    log.Fatal(http.ListenAndServe(":8080", mux))
+}()
+
+// Bad: shutdown context created but never used
+shutdownCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+defer cancel()
+_ = shutdownCtx
+
+// Bad: internet-facing server with no limits
+srv := &http.Server{Addr: ":8080", Handler: mux}
+
+// Bad: unbounded body read
+body, err := io.ReadAll(r.Body)
+_ = body
+_ = err
+```
+
+---
+
+## 10. Security Defaults
+
+Security rules are style rules in production systems.
+
+### Randomness and Secrets
+
+- Never use `math/rand` for tokens, passwords, session IDs, CSRF secrets, or API keys.
+- Use `crypto/rand`.
+- For text secrets, `rand.Text()` is acceptable in Go 1.24+.
+
+### HTTP and Input Handling
+
+- Use `html/template` for HTML output, not `text/template`.
+- Bound request size before decode.
+- Validate path, query, header, and body inputs explicitly.
+- Reject or ignore unknown fields only intentionally.
+- Avoid decoding arbitrary JSON directly into broad `map[string]any` structures unless there is a strong reason.
+
+### Database Access
+
+- Use `QueryContext`, `ExecContext`, and `PrepareContext`.
+- Always parameterize SQL.
+- Close `Rows` and check `rows.Err()`.
+- Use transactions for multi-step state changes.
+
+### Process and OS Interaction
+
+- Prefer library APIs over shelling out.
+- If you must call external commands, use `exec.CommandContext`.
+- Never interpolate untrusted input into shell commands.
+
+### Dependency and Vulnerability Management
+
+- Keep Go and dependencies current.
+- Run `govulncheck ./...` in CI and before releases.
+- Review dependency upgrades, do not blindly auto-upgrade.
+
+### Common Mistakes
+
+**Insecure randomness for tokens or IDs:**
+
+```go
+// Bad — math/rand is predictable
+token := strconv.Itoa(rand.Int())
+
+// Good — crypto/rand, Go 1.24+
+token := rand.Text()
+```
+
+**Unbounded request body:**
+
+```go
+// Bad — the client controls your memory
+body, err := io.ReadAll(r.Body)
+
+// Good — cap before reading
+r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB
+body, err := io.ReadAll(r.Body)
+```
+
+**String-concatenated SQL:**
+
+```go
+// Bad — SQL injection
+q := "SELECT * FROM users WHERE email = '" + email + "'"
+rows, err := db.QueryContext(ctx, q)
+
+// Good — parameterized
+rows, err := db.QueryContext(ctx,
+    "SELECT id, name FROM users WHERE email = ?", email)
+```
+
+**`text/template` for HTML output:**
+
+```go
+// Bad — no HTML escaping, XSS-prone
+import "text/template"
+
+// Good — context-aware escaping
+import "html/template"
+```
+
+**Forgetting to check `rows.Err()`:**
+
+```go
+// Bad — iteration errors are silently swallowed
+for rows.Next() {
+    // ...
+}
+rows.Close()
+
+// Good
+defer rows.Close()
+for rows.Next() {
+    // ...
+}
+if err := rows.Err(); err != nil {
+    return fmt.Errorf("scan users: %w", err)
 }
 ```
 
 ---
 
-## 10. Testing
+## 11. Testing
 
-### Table-Driven Tests
+### Required Rules
+
+1. Prefer table-driven tests.
+2. Use `t.Run()` for subtests when cases are logically distinct.
+3. Use `t.Helper()` in helpers.
+4. Call `t.Fatal` and `t.FailNow` only from the test goroutine.
+5. Cover positive, negative, boundary, zero-value, nil, and malformed-input cases.
+6. Add fuzz tests for parsers, protocol handlers, decoders, and boundary-heavy code.
+7. Run `-race` in CI on supported platforms.
+
+### Example
 
 ```go
 func TestBundlePolicy(t *testing.T) {
     tests := []struct {
-        name     string
-        input    string
-        expected BundlePolicy
+        name string
+        in   string
+        want BundlePolicy
     }{
-        {"balanced", "balanced", BundlePolicyBalanced},
-        {"max-compat", "max-compat", BundlePolicyMaxCompat},
-        {"unknown", "foobar", BundlePolicyUnknown},
+        {name: "balanced", in: "balanced", want: BundlePolicyBalanced},
+        {name: "unknown", in: "foobar", want: BundlePolicyUnknown},
     }
+
     for _, tt := range tests {
         t.Run(tt.name, func(t *testing.T) {
-            got := newBundlePolicy(tt.input)
-            assert.Equal(t, tt.expected, got)
+            got := newBundlePolicy(tt.in)
+            assert.Equal(t, tt.want, got)
         })
     }
 }
 ```
 
-### Key Testing Rules
-
-- Use `t.Run()` for subtests
-- Use `t.Helper()` in test helpers
-- Use `t.Fatal` only for setup failures — use `t.Error` in goroutines
-- Include positive, negative, boundary, nil, zero, and max-value cases
-- Run with `-race` flag always
-
-### Assertion Style (pion uses testify)
+### Fuzzing
 
 ```go
-import "github.com/stretchr/testify/assert"
+func FuzzParsePacket(f *testing.F) {
+    f.Add([]byte{0x01, 0x02})
 
-assert.NoError(t, err)
-assert.Equal(t, expected, actual)
-assert.NotNil(t, result)
-assert.True(t, condition, "context: %v", detail)
-```
-
-### Error Messages
-
-Always include: what was wrong, inputs, got, expected:
-
-```go
-t.Errorf("Lookup(%q) = %d; want %d", tt.input, got, tt.want)
-```
-
-### Test File Organization
-
-- Tests in same package (not `_test` package)
-- `filename_test.go` alongside source
-- Build-tag variants: `filename_go_test.go`, `filename_js_test.go`
-- Test fixtures in `testdata/` directory
-
-### Test Helpers
-
-```go
-func newTestPair(t *testing.T) (*PeerConnection, *PeerConnection) {
-    t.Helper()
-    // setup...
-    t.Cleanup(func() { closePair(pc1, pc2) })
-    return pc1, pc2
+    f.Fuzz(func(t *testing.T, data []byte) {
+        _, _ = ParsePacket(data)
+    })
 }
 ```
 
+Rules:
+
+- Store seed corpora in `testdata/fuzz/<Name>/`
+- Prefer invariants, round-trips, and crash-freedom checks
+- Use `t.Context()` in tests when cancellation should follow test lifetime
+- Use `testing/synctest` for concurrency-heavy code when virtual time helps
+
 ---
 
-## 11. Documentation & Comments
+## 12. Logging and Observability
+
+Prefer structured logging for new code.
 
 ### Rules
 
-- All exported names **must** have doc comments
-- Comments are complete English sentences beginning with the declared name
-- Use `//` comments, not `/* */`
+1. Use `log/slog` for new services unless the package already uses a different logger consistently.
+2. Log enough context to debug the failure once.
+3. Do not log the same error repeatedly at multiple layers.
+4. Never log secrets or raw sensitive payloads.
+5. Prefer fields over formatted blobs.
 
-### Package Comments
+### Example
 
 ```go
-// Package rtcerr implements the error wrappers defined throughout the
-// WebRTC 1.0 specifications.
+logger.Info("processing inspection",
+    "inspection_id", id,
+    "status", status,
+)
+```
+
+### Redaction
+
+```go
+type Secret string
+
+func (Secret) LogValue() slog.Value {
+    return slog.StringValue("[redacted]")
+}
+```
+
+Use `LogValuer` or `HandlerOptions.ReplaceAttr` for central redaction.
+
+---
+
+## 13. Comments and Documentation
+
+Rules:
+
+- All exported identifiers must have doc comments.
+- Comments should explain what or why, not restate how.
+- Use complete English sentences.
+- Prefer `//` comments.
+- Rewrite unclear code instead of explaining it with a long comment block.
+
+Package comment example:
+
+```go
+// Package rtcerr defines error wrappers used by the RTC stack.
 package rtcerr
 ```
 
-### Type & Function Comments
+---
 
-```go
-// DataChannel represents a WebRTC DataChannel.
-// The DataChannel interface represents a network channel
-// which can be used for bidirectional peer-to-peer transfers of arbitrary data.
-type DataChannel struct { ... }
+## 14. File Organization
 
-// Bind is called by the PeerConnection after negotiation is complete.
-// This asserts that the code requested is supported by the remote peer.
-func (s *TrackLocalStaticRTP) Bind(ctx TrackLocalContext) (RTPCodecParameters, error) { ... }
-```
+Default order within a file:
 
-### Content Principles
+1. License header
+2. Build tags
+3. Package declaration
+4. Imports
+5. Constants
+6. Variables and sentinels
+7. `init()` (only when unavoidable)
+8. Types
+9. Constructors
+10. Exported methods
+11. Unexported methods
+12. Helpers
 
-- Comments explain **what** and **why**, not **how**
-- If you need a long comment to explain code, rewrite the code
-- Do not add comments that restate the code
-
-### License Header (pion convention)
-
-```go
-// SPDX-FileCopyrightText: 2026 The Pion community <https://pion.ly>
-// SPDX-License-Identifier: MIT
-```
+Let `goimports` manage import grouping.
 
 ---
 
-## 12. Code Organization Within Files
+## 15. Build Tags and Platform Files
 
-Follow this ordering:
-
-```go
-// 1. License header (SPDX)
-// 2. Build tags (if needed)
-//go:build !js
-
-// 3. Package declaration
-package webrtc
-
-// 4. Imports (stdlib, then external, then internal — goimports handles this)
-import (
-    "context"
-    "fmt"
-    "sync"
-
-    "github.com/pion/logging"
-
-    "github.com/vtpl1/vms/internal/domain/camera"
-)
-
-// 5. Constants
-const (
-    maxRetries    = 3
-    defaultBuffer = 4096
-)
-
-// 6. Sentinel errors
-var (
-    ErrNotFound    = errors.New("not found")
-    ErrUnavailable = errors.New("unavailable")
-)
-
-// 7. Type definitions
-type Service struct { ... }
-
-// 8. Constructor
-func NewService(...) *Service { ... }
-
-// 9. Exported methods
-func (s *Service) Process(ctx context.Context) error { ... }
-
-// 10. Unexported methods
-func (s *Service) validate() error { ... }
-
-// 11. Helper / free functions
-func parseConfig(raw string) Config { ... }
-```
-
----
-
-## 13. Logging
-
-### Logger Setup (pion pattern)
+Use exactly one `//go:build` line per file.
 
 ```go
-type Service struct {
-    log logging.LeveledLogger
-}
-
-func NewService(logFactory logging.LoggerFactory) *Service {
-    return &Service{
-        log: logFactory.NewLogger("service-name"),
-    }
-}
-```
-
-### Usage
-
-```go
-s.log.Infof("Processing inspection %s", id)
-s.log.Warnf("Retry %d/%d for %s", attempt, maxRetries, op)
-s.log.Errorf("Failed to register codecs: %v", err)
-```
-
-### Structured Logging with slog (Go 1.21+)
-
-For new services, prefer `log/slog`:
-
-```go
-slog.Info("processing inspection",
-    "id", id,
-    "status", status,
-)
-
-// Fan-out to multiple handlers (Go 1.26+)
-handler := slog.NewMultiHandler(jsonHandler, consoleHandler)
-```
-
----
-
-## 14. Build Tags & Platform Support
-
-### Format (Go 1.17+ syntax)
-
-```go
-//go:build !js
-//go:build js && wasm
 //go:build linux && amd64
+
+package foo
 ```
 
-### File Naming Convention
+Rules:
 
-```
-datachannel.go           -- shared code
-datachannel_js.go        -- JavaScript/WASM only
-datachannel_linux.go     -- Linux only
-datachannel_test.go      -- shared tests
-datachannel_go_test.go   -- native Go tests
-datachannel_js_test.go   -- JS tests
-```
+- Follow the build tag with a blank line.
+- Keep platform-specific behavior in platform-specific files.
+- Prefer filename constraints such as `_linux.go`, `_windows.go`, `_js.go`.
 
 ---
 
-## 15. Linting
+## 16. Modern Go Guidance
 
-### Recommended golangci-lint Configuration
+Adopt newer standard library and language features when they improve clarity.
 
-Key linters to enable:
+Prefer:
 
-| Linter | Purpose |
-|--------|---------|
-| `errcheck` | Ensure errors are checked |
-| `errname` | Error variable naming (`Err` prefix) |
-| `errorlint` | Correct error wrapping/comparison |
-| `exhaustive` | Enum switch completeness |
-| `forbidigo` | Ban `fmt.Print`, `log.Fatal`, `panic` |
-| `gocognit` | Cognitive complexity |
-| `govet` | Suspicious constructs |
-| `revive` | Extensible linting (prefer `any` over `interface{}`) |
-| `staticcheck` | Advanced static analysis |
-| `unparam` | Unused function parameters |
-| `misspell` | Spelling errors in comments |
+- `for i := range n` over `for i := 0; i < n; i++` when it is clearer
+- `strings.Cut` over `Index` plus slicing
+- `slices.Contains`, `slices.Sort`, `maps.Clone`, `maps.Copy`
+- `min` and `max`
+- `reflect.TypeFor[T]()`
+- `sync.WaitGroup.Go`
+- `testing.B.Loop()`
+- `testing.T.Context()`
 
-### Run Modernizers (Go 1.26+)
+Do not force a modern replacement when it makes code less readable.
+
+---
+
+## 17. Linting and Merge Gates
+
+### Minimum CI Commands
+
+Run `-race` where the target platform and toolchain support it:
 
 ```bash
-go fix ./...  # applies ~26 modernizer analyzers automatically
+go test ./...
+go test -race ./...
+go vet ./...
+govulncheck ./...
 ```
 
-Key modernizers: `rangeint`, `forvar`, `minmax`, `slicescontains`, `slicessort`, `stringscut`, `waitgroup`, `bloop`, `testingcontext`, `errorsastype`, `newexpr`, `omitzero`, `atomic`.
+### Recommended `golangci-lint` Checks
+
+- `errcheck`
+- `errname`
+- `errorlint`
+- `exhaustive`
+- `forbidigo`
+- `gosec`
+- `govet`
+- `bodyclose`
+- `rowserrcheck`
+- `sqlclosecheck`
+- `staticcheck`
+- `revive`
+- `misspell`
+
+Pay attention in particular to these `govet` analyzers:
+
+- `lostcancel`
+- `testinggoroutine`
+- `waitgroup`
+- `slog`
+- `stdversion`
+
+Run the `modernize` analyzer periodically (via `gopls` code actions or `golang.org/x/tools/gopls/internal/analysis/modernize`) to pick up safe rewrites for newer standard-library idioms. The legacy `go fix` tool is unrelated and only handles a small set of historical rewrites.
 
 ---
 
-## 16. Anti-Patterns
+## 18. Anti-Patterns
 
-| Anti-Pattern | Problem | Fix |
-|---|---|---|
-| `panic` for error handling | Crashes program | Return errors as values |
-| `result, _ := f()` | Hides failures | Check and handle every error |
-| `SCREAMING_SNAKE_CASE` | Not idiomatic Go | Use `MixedCaps` |
-| `Get` prefix on getters | Redundant | Just `Name()` not `GetName()` |
-| `this`/`self` receiver | Not idiomatic | Use 1–2 letter abbreviation |
-| `interface{}` | Outdated | Use `any` |
-| `for i := 0; i < n; i++` | Outdated | Use `for i := range n` |
-| `v := v` in loops | Unnecessary since Go 1.22 | Remove it |
-| `sort.Slice(s, less)` | Outdated | Use `slices.Sort(s)` |
-| Manual contains loop | Verbose | Use `slices.Contains` |
-| `if a < b { x = a }` | Verbose | Use `min(a, b)` |
-| Store `context.Context` in struct | Wrong lifecycle | Pass as first parameter |
-| Generic packages (`util`) | Dumping ground | Name by purpose |
-| Log AND return same error | Duplicated reporting | Handle at one level only |
-| Deep package nesting | Cognitive load | Flat hierarchies, 1–2 levels |
-| Mixed pointer/value receivers | Confusing API | Pick one per type |
-| `import .` in production | Obscures origin | Use explicit qualification |
-| `else` after error return | Unnecessary nesting | Return early |
-| `interface{}` in new code | Outdated syntax | Use `any` (Go 1.18+) |
-| `wg.Add(1); go func(){ defer wg.Done() }` | Verbose, error-prone | Use `wg.Go(f)` (Go 1.25+) |
-| `for i := 0; i < b.N; i++` in benchmarks | Setup re-runs | Use `for b.Loop()` (Go 1.24+) |
-| `strings.Split` in range | Allocates slice | Use `strings.SplitSeq` (Go 1.24+) |
-| `omitempty` on struct fields | Doesn't work correctly | Use `omitzero` (Go 1.24+) |
-| `reflect.TypeOf((*T)(nil)).Elem()` | Verbose | Use `reflect.TypeFor[T]()` (Go 1.22+) |
+Avoid these unless there is a documented exception. The "Caught by" column lists what will flag it automatically — rows marked *manual review* need a reviewer's eyes because no linter reliably catches them.
 
----
-
-## Quick Reference: Modern Go Replacements
-
-| Old Pattern | Modern Replacement | Since |
-|---|---|---|
-| `interface{}` | `any` | 1.18 |
-| `strings.Index` + slice | `strings.Cut` | 1.18 |
-| `HasPrefix` + `TrimPrefix` | `strings.CutPrefix` | 1.20 |
-| `if a < b` conditional assign | `min()` / `max()` | 1.21 |
-| `sort.Slice` | `slices.Sort` / `slices.SortFunc` | 1.21 |
-| Manual loop search | `slices.Contains` | 1.21 |
-| Map copy loop | `maps.Clone` / `maps.Copy` | 1.21 |
-| `for i := 0; i < n; i++` | `for i := range n` | 1.22 |
-| `v := v` in loop body | Remove it | 1.22 |
-| `reflect.TypeOf((*T)(nil)).Elem()` | `reflect.TypeFor[T]()` | 1.22 |
-| 3rd-party HTTP router (basic) | `http.HandleFunc("GET /path/{id}", h)` | 1.22 |
-| `tools.go` blank imports | `tool` directive in `go.mod` | 1.24 |
-| `omitempty` on structs | `omitzero` | 1.24 |
-| `for i := 0; i < b.N; i++` | `for b.Loop()` | 1.24 |
-| `context.WithCancel` in tests | `t.Context()` | 1.24 |
-| `runtime.SetFinalizer` | `runtime.AddCleanup` | 1.24 |
-| `for range strings.Split(s, d)` | `for range strings.SplitSeq(s, d)` | 1.24 |
-| `wg.Add; go func; defer Done` | `wg.Go(f)` | 1.25 |
-| `var e *T; errors.As(err, &e)` | `errors.AsType[*T](err)` | 1.26 |
-| Pointer helper `ptr(v)` | `new(expr)` | 1.26 |
-| `atomic.AddInt32(&x, 1)` | `x.Add(1)` (typed atomics) | 1.19 |
-| `[]byte(fmt.Sprintf(...))` | `fmt.Appendf(nil, ...)` | 1.19 |
+| Anti-pattern | Why it is bad | Preferred fix | Caught by |
+|---|---|---|---|
+| `result, _ := f()` | hides failure | check or return the error | `errcheck` |
+| unchecked error from `defer Close()` | swallows write/flush errors | capture in a named return | `errcheck` |
+| wrapping with `%v` instead of `%w` | breaks `errors.Is` / `errors.As` | use `%w` | `errorlint` |
+| comparing errors with `==` | fails on wrapped errors | `errors.Is` / `errors.As` | `errorlint` |
+| `panic` for normal errors | crashes process | return an error | manual review |
+| `log.Fatal` in library code | exits process from the wrong layer | return an error | `revive` (deep-exit) |
+| `log.Fatal` in a goroutine | skips deferred cleanup | return error to `main()` | `revive` (deep-exit) + manual |
+| storing `context.Context` in a struct | wrong lifetime | pass it as first parameter | `containedctx` |
+| discarding the `cancel` from `context.WithCancel` | leaks context resources | always `defer cancel()` | `govet` (lostcancel) |
+| `interface{}` in new code | non-idiomatic since Go 1.18 | use `any` | `revive` (use-any) |
+| `SCREAMING_SNAKE_CASE` | not idiomatic Go | use `MixedCaps` | `revive` (var-naming) |
+| `GetName()` getter style | redundant | use `Name()` | manual review |
+| mixed pointer and value receivers | confusing API | pick one receiver style per type | `revive` (receiver-naming) — partial; manual |
+| `import .` | obscures origin | use explicit imports | `revive` (dot-imports) |
+| building SQL with string concatenation | injection risk | use parameters | `gosec` (G201/G202) |
+| `math/rand` for secrets | predictable output | use `crypto/rand` | `gosec` (G404) |
+| `text/template` for HTML | injection risk | use `html/template` | manual review |
+| unbounded `io.ReadAll` on request bodies | DoS and memory risk | use `http.MaxBytesReader` | manual review |
+| unbounded goroutine fan-out | resource exhaustion | use `errgroup.SetLimit` or a worker pool | manual review |
+| bare `http.ListenAndServe` in services | no graceful shutdown path | use `http.Server` plus `Shutdown` | `gosec` (G114) — partial; manual |
+| unclosed HTTP response body | goroutine and fd leak | `defer resp.Body.Close()` | `bodyclose` |
+| unchecked `rows.Err()` after iteration | silent query errors | check `rows.Err()` | `rowserrcheck` |
+| unclosed `sql.Rows` / `sql.Stmt` | connection leak | `defer rows.Close()` | `sqlclosecheck` |
+| starting a goroutine from `TestXxx` that calls `t.Fatal` | test reports wrong pass/fail | signal the main goroutine | `govet` (testinggoroutine) |
 
 ---
 
-## Sources
+## 19. Before You Merge
 
-- [pion/webrtc](https://github.com/pion/webrtc) — reference implementation analyzed
+A scannable checklist for authors and reviewers. This restates and extends §2 — §2 is the minimum bar, this is the full sweep for any non-trivial change. Tick through it on the PR.
+
+**Formatting and hygiene**
+
+- [ ] `gofmt` / `goimports` clean (or `gofumpt` if the module uses it)
+- [ ] `golangci-lint run` clean, or each suppression has an inline comment explaining why
+- [ ] No new `TODO` / `FIXME` without an owner or ticket reference
+
+**Correctness**
+
+- [ ] Every error is checked or returned
+- [ ] Errors are wrapped with `%w` when adding context; `%v` is only used for pure formatting
+- [ ] `errors.Is` / `errors.As` used for error matching — no `==` against wrapped sentinels
+- [ ] No `panic` or `log.Fatal` outside `main()`
+- [ ] `context.Context` is the first parameter on any request-scoped or cancelable function
+- [ ] No `context.Context` stored in a struct
+- [ ] Every `context.WithCancel` / `WithTimeout` / `WithDeadline` has a matching `cancel()`
+
+**Concurrency**
+
+- [ ] Every new goroutine has a documented termination path
+- [ ] Fan-out driven by external input uses `errgroup.SetLimit` or a worker pool
+- [ ] Shared mutable state is protected by mutex, channel ownership, *or* a typed atomic — not more than one, unless the design is documented
+- [ ] `go test -race` passes on supported platforms
+
+**HTTP, I/O, and database**
+
+- [ ] Any internet-facing `http.Server` sets `ReadHeaderTimeout`, `WriteTimeout`, `IdleTimeout`, and `MaxHeaderBytes`
+- [ ] Request bodies are bounded with `http.MaxBytesReader` before decoding
+- [ ] HTTP response bodies are `Close`d via `defer` on the line after acquisition
+- [ ] `sql.Rows` closed, and `rows.Err()` checked
+- [ ] All SQL is parameterized — no string concatenation of untrusted input
+- [ ] `QueryContext` / `ExecContext` used, not their non-context variants
+
+**Security**
+
+- [ ] No secrets, tokens, session IDs, or raw PII in logs or error messages
+- [ ] `crypto/rand` (not `math/rand`) for any security-sensitive randomness
+- [ ] `html/template` — not `text/template` — for HTML output
+- [ ] `govulncheck ./...` clean
+
+**Tests and docs**
+
+- [ ] New code has tests covering positive, negative, zero-value, nil, and boundary cases
+- [ ] Parsers, decoders, and protocol handlers have at least one fuzz target
+- [ ] All new exported identifiers have doc comments
+- [ ] CHANGELOG / release notes updated if the change is user-visible
+
+---
+
+## 20. Sources
+
+- [pion/webrtc](https://github.com/pion/webrtc)
 - [Google Go Style Guide](https://google.github.io/styleguide/go/)
 - [Effective Go](https://go.dev/doc/effective_go)
 - [Go Code Review Comments](https://go.dev/wiki/CodeReviewComments)
-- [Go 1.22–1.26 Release Notes](https://go.dev/doc/)
-- [Go `fix` Modernizers](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize)
-- [Dave Cheney — Practical Go](https://dave.cheney.net/practical-go)
+- [Go release notes](https://go.dev/doc/)
+- [Go Security Best Practices](https://go.dev/doc/security/best-practices)
+- [Go Vulnerability Management / govulncheck](https://go.dev/doc/security/vuln/)
+- [Go Race Detector](https://go.dev/doc/articles/race_detector.html)
+- [`os/signal`](https://pkg.go.dev/os/signal)
+- [`net/http`](https://pkg.go.dev/net/http)
+- [`encoding/json`](https://pkg.go.dev/encoding/json)
+- [`encoding/json/v2`](https://pkg.go.dev/encoding/json/v2)
+- [Go `fix` modernizers](https://pkg.go.dev/golang.org/x/tools/go/analysis/passes/modernize)
