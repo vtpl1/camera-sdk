@@ -393,7 +393,11 @@ func parseChallenge(header string) map[string]string {
 		if !ok {
 			continue
 		}
-		params[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"`)
+		key := strings.TrimSpace(k)
+		if key == "" {
+			continue
+		}
+		params[key] = strings.Trim(strings.TrimSpace(v), `"`)
 	}
 	return params
 }
