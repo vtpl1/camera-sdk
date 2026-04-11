@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"time"
 
@@ -130,8 +131,7 @@ func parseXAddrs(body string, dev *camera.DiscoveredDevice) {
 	parts := strings.Split(dev.ONVIFEndpoint, ":")
 	if len(parts) >= 3 {
 		portStr := strings.Split(parts[2], "/")[0]
-		var port int
-		if n, _ := fmt.Sscanf(portStr, "%d", &port); n == 1 {
+		if port, err := strconv.Atoi(portStr); err == nil {
 			dev.ONVIFPort = port
 		}
 	}

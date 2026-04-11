@@ -6,6 +6,7 @@ import (
 	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -85,7 +86,12 @@ func (a *Adapter) StreamProfiles(ctx context.Context, addr string, creds camera.
 			fmt.Sprintf("videoin_c0_s%d_resolution", e.index),
 		)
 	}
-	codecKV, _ := doCGI(ctx, addr, creds, "/cgi-bin/admin/getparam.cgi?"+strings.Join(codecParams, "&"))
+	// Codec/resolution lookup is best-effort; on failure we still return the
+	// stream profiles with empty codec/resolution fields.
+	codecKV, codecErr := doCGI(ctx, addr, creds, "/cgi-bin/admin/getparam.cgi?"+strings.Join(codecParams, "&"))
+	if codecErr != nil {
+		codecKV = nil
+	}
 
 	var profiles []camera.StreamProfile
 	for i, e := range entries {
@@ -309,7 +315,11 @@ func doCGI(ctx context.Context, addr string, creds camera.DeviceCredentials, pat
 				return nil, err
 			}
 		} else {
-			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			var req2 *http.Request
+			req2, err = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+			if err != nil {
+				return nil, err
+			}
 			req2.SetBasicAuth(creds.Username, creds.Password)
 			resp, err = client.Do(req2)
 			if err != nil {
@@ -320,7 +330,7 @@ func doCGI(ctx context.Context, addr string, creds camera.DeviceCredentials, pat
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusUnauthorized {
-		return nil, fmt.Errorf("401 unauthorized")
+		return nil, errors.New("401 unauthorized")
 	}
 
 	data, err := httpx.ReadAll(resp.Body)
